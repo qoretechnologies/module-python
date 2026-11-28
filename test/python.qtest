@@ -895,9 +895,10 @@ int sub get_count() { return count; }
             }
         }
 
-        # Python values that a restricted Program gets from other code are capabilities, as in Qore: they run in the
-        # Program where they were created; a child Program inherits the constants that its parent imported unless it
-        # is created with PO_NO_INHERIT_SYSTEM_CONSTANTS (issue 5521)
+        # Python callables that a restricted Program gets from other code are capabilities, as in Qore: they run in
+        # the Program where they were created; a child Program inherits the constants that its parent imported unless
+        # it is created with PO_NO_INHERIT_SYSTEM_CONSTANTS (issue 5521).  The methods of a Python object are builtin
+        # methods, checked against the code that calls them (qore#7543)
         {
             unlink(marker);
             File f();
@@ -925,13 +926,26 @@ auto sub get_bound() { return Python::restricted_caps::bound; }
 ", "restricted-parent");
             int po = PO_NO_UNCONTROLLED_APIS;
 
-            # inherited constants: a bound method and an object, whose method is called
+            # an inherited constant: a bound method, a call reference that the trusted parent created, is a capability
             hash<string, string> caps = {
                 "bound method constant": "auto sub go(string p) { auto f = Python::restricted_caps::bound; "
                     "return f(p); }",
-                "object constant": "auto sub go(string p) { auto o = Python::restricted_caps::toucher; "
-                    "return o.touch(p); }",
             };
+            # an inherited object constant is not: its class is a builtin class of the python module whose methods are
+            # in the uncontrolled-API domain, and a builtin method's domains are checked against the restrictions of
+            # the code that calls it, also when the call enters the Program of the class (qore#7543)
+            {
+                string object_code = "auto sub go(string p) { auto o = Python::restricted_caps::toucher; "
+                    "return o.touch(p); }";
+                assertThrows("INVALID-FUNCTION-ACCESS", "Toucher::touch.*UNCONTROLLED_API", \parent.callFunction(),
+                    ("run_child", po, object_code, (marker,)), "object constant: the method is refused");
+                assertFalse(is_file(marker), "object constant: the Python code did not run");
+                # the trusted parent calls the same method
+                assertTrue(parent.callFunction("run_child", 0, object_code, (marker,)),
+                    "object constant: unrestricted code calls the method");
+                assertTrue(is_file(marker), "object constant: unrestricted: the Python code ran");
+                unlink(marker);
+            }
             foreach hash<auto> c in (caps.pairIterator()) {
                 assertTrue(parent.callFunction("run_child", po, c.value, (marker,)), c.key);
                 assertTrue(is_file(marker), c.key + ": the capability ran");
