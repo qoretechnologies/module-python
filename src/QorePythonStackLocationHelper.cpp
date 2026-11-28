@@ -180,19 +180,31 @@ void QorePythonStackLocationHelper::readPythonStack() const {
             begin_found = true;
         }
 
+        if (!frame_obj || !PyFrame_Check(*frame_obj)) {
+            break;
+        }
         PyFrameObject* frame = reinterpret_cast<PyFrameObject*>(*frame_obj);
 
-        const char* filename;
-        int line;
-        const char* funcname;
-        // get line number
+        // a frame that runs no code object has no location: with Python 3.15, the code of a frame can be None
+        // (issue #84: a Python thread that called Qore while its interpreter was interrupted); it is skipped
         QorePythonReferenceHolder code((PyObject*)PyFrame_GetCode(frame));
-        line = PyCode_Addr2Line((PyCodeObject*)*code, PyFrame_GetLasti(frame));
-        QorePythonReferenceHolder filename_obj(PyObject_GetAttrString(*code, "co_filename"));
-        filename = PyUnicode_AsUTF8(*filename_obj);
-
-        QorePythonReferenceHolder funcname_obj(PyObject_GetAttrString(*code, "co_qualname"));
-        funcname = PyUnicode_AsUTF8(*funcname_obj);
+        if (!code || !PyCode_Check(*code)) {
+            PyErr_Clear();
+            ++depth;
+            continue;
+        }
+        PyCodeObject* code_obj = reinterpret_cast<PyCodeObject*>(*code);
+        int line = PyCode_Addr2Line(code_obj, PyFrame_GetLasti(frame));
+        // read from the code object's fields: an attribute lookup can fail, and a failed lookup returned NULL to
+        // PyUnicode_AsUTF8()
+        const char* filename = PyUnicode_Check(code_obj->co_filename) ? PyUnicode_AsUTF8(code_obj->co_filename)
+            : nullptr;
+        const char* funcname = PyUnicode_Check(code_obj->co_qualname) ? PyUnicode_AsUTF8(code_obj->co_qualname)
+            : nullptr;
+        if (!filename || !funcname) {
+            PyErr_Clear();
+            break;
+        }
         // get normalized path
         QorePythonReferenceHolder np_obj(normalizePath(filename));
         if (!np_obj) {
