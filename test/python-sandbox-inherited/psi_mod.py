@@ -9,6 +9,12 @@ def get_state():
     return state
 
 
+def set_state(new_state):
+    global state
+    state = new_state
+    return state
+
+
 class Cls:
     def __init__(self):
         self.where = state
@@ -21,6 +27,12 @@ class Cls:
 
     @staticmethod
     def static_state():
+        return state
+
+    @staticmethod
+    def set_static_state(new_state):
+        global state
+        state = new_state
         return state
 
     @classmethod

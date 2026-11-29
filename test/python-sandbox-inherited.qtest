@@ -17,6 +17,10 @@
 %requires QUnit
 # the library is loaded by the host: library code that every Program shares
 %requires PsiPyLib
+# the reflection module (from the qore repository) is loaded by the host for the cases that use it
+%try-module reflection
+%define NoReflection
+%endtry
 
 %exec-class PythonSandboxInheritedTest
 
@@ -25,6 +29,7 @@ class PythonSandboxInheritedTest inherits QUnit::Test {
         # the code of the host Program, which imports the Python symbols that its children inherit
         const HostSource = "%requires python\n"
             "object sub new_obj() { return new Python::psi_mod::Cls(); }\n"
+            "string sub get_state() { return Python::psi_mod::get_state(); }\n"
             "code sub get_func_ref() { return \\Python::psi_mod::get_state(); }\n"
             "code sub get_closure() { return string sub () { return Python::psi_mod::get_state(); }; }\n"
             "Program sub child(int opts, *SandboxManager sm, string src, *string path) {\n"
@@ -64,8 +69,19 @@ class PythonSandboxInheritedTest inherits QUnit::Test {
             "    }();\n"
             "    return q.get();\n"
             "}\n"
+            # the Program's own Python code that uses the inherited symbols through the qore package
+            "auto sub py_expr(string expr) { return Python::PythonProgram::evalExpression(expr); }\n"
+            "auto sub py_object(string src) {\n"
+            "    Python::PythonProgram p(src, \"psi-py\");\n"
+            "    return p.callFunction(\"f\");\n"
+            "}\n"
+            # built-in dynamic calls
+            "auto sub call_func() { return call_function(\"Python::psi_mod::get_state\"); }\n"
+            "auto sub call_func_args() { return call_function_args(\"Python::psi_mod::get_state\", ()); }\n"
             # Python values that other code gives the Program are capabilities
             "auto sub given_obj(object o) { return o.get_where(); }\n"
+            # a static method is an operation of the class: refused also through a given object
+            "auto sub given_obj_static(object o) { return o.static_state(); }\n"
             "auto sub given_code(code c) { return c(); }\n"
             # library code that loaded python uses its own imports
             "auto sub lib_root() { return PsiPyLib::lib_root(16.0); }\n"
@@ -76,6 +92,35 @@ class PythonSandboxInheritedTest inherits QUnit::Test {
             "auto sub own_function() { return Python::psi_own::own_state(); }\n"
             "auto sub own_constructor() { object o = new Python::psi_own::OwnCls(); return o.get(); }\n"
             "auto sub own_static_method() { return Python::psi_own::OwnCls::static_own(); }\n";
+
+        # the code that the child Programs add to use inherited Python symbols through the reflection module
+        const ReflectionSource = "%requires reflection\n"
+            "auto sub reflect_func() { return Function::forName(\"Python::psi_mod::get_state\").call(); }\n"
+            "auto sub reflect_static() { return Class::forName(\"Python::psi_mod::Cls\").getStaticMethod(\"static_state\")"
+            ".call(); }\n"
+            "auto sub reflect_new() { return Class::forName(\"Python::psi_mod::Cls\").newObject().get_where(); }\n";
+
+        # the Python code that uses inherited Python symbols through the qore package: expression -> result for code
+        # that no sandbox governs
+        const PyRefused = {
+            "__import__('qore.__root__.Python.psi_mod', fromlist=['get_state']).get_state()": "host",
+            "__import__('qore.__root__.Python.psi_mod', fromlist=['Cls']).Cls().get_where()": "host",
+            "__import__('qore.__root__.Python.psi_mod', fromlist=['Cls']).Cls.static_state()": "host",
+            "__import__('qore.__root__.Python.psi_mod', fromlist=['Cls']).Cls.class_state()": "host",
+            "__import__('qore.__root__.Python.psi_mod', fromlist=['Cls']).Cls.c_static_len('host')": 4,
+            "__import__('qore.__root__.Python.fractions', fromlist=['Fraction']).Fraction.from_float(0.5).__str__()":
+                "1/2",
+            "__import__('qore.__root__.Python.math', fromlist=['sqrt']).sqrt(9.0)": 3.0,
+        };
+
+        # Python programs whose function f() uses inherited Python symbols through the qore package
+        const PyObjRefused = {
+            # a static method called through an object without a Qore object
+            "from qore.__root__.Python.psi_mod import Cls\ndef f():\n    return Cls.__new__(Cls).static_state()\n":
+                "host",
+            "import qore.__root__.Python.psi_mod as m\ndef f():\n    return m.Cls.static_state()\n": "host",
+            "import qore.__root__.Python.psi_mod as m\ndef f():\n    return m.get_state()\n": "host",
+        };
 
         # the calls refused to code that a sandbox governs, and their results for other code
         const Refused = {
@@ -97,6 +142,9 @@ class PythonSandboxInheritedTest inherits QUnit::Test {
         addTestCase("a sandboxed Program's own imports", \testOwnImports());
         addTestCase("library code that loaded python uses its own imports for a sandboxed caller", \testLibrary());
         addTestCase("a sandbox that refuses uncontrolled APIs refuses the calls", \testRestrictingSandbox());
+        addTestCase("sandboxed Python code is refused inherited Python symbols through the qore package",
+            \testSandboxedPython());
+        addTestCase("dynamic calls of inherited Python symbols by sandboxed code", \testDynamicCalls());
         addTestCase("sandboxed code without a Python program of its own is refused inherited Python symbols",
             \testNoProgramData());
         set_return_value(main());
@@ -160,6 +208,66 @@ class PythonSandboxInheritedTest inherits QUnit::Test {
         assertEq("host", c.callFunction("given_code", h.callFunction("get_func_ref")));
         # a closure of the host
         assertEq("host", c.callFunction("given_code", h.callFunction("get_closure")));
+        # a static method is an operation of the class, not of the object: it is refused also through a given object
+        assertThrows("PYTHON-ERROR", "static method 'Cls::static_state'", \c.callFunction(),
+            ("given_obj_static", h.callFunction("new_obj")));
+        assertEq("host", child(h).callFunction("given_obj_static", h.callFunction("new_obj")));
+    }
+
+    testSandboxedPython() {
+        Program h = host();
+        foreach int opts in ((PO_NEW_STYLE, PO_NEW_STYLE | PO_NO_INHERIT_PROGRAM_DATA)) {
+            Program c = child(h, trusting(), opts);
+            # (a sandboxed Program without a Python program of its own has none to run Python code in: also PYTHON-ERROR)
+            foreach string expr in (keys PyRefused) {
+                assertThrows("PYTHON-ERROR", \c.callFunction(), ("py_expr", expr), expr);
+            }
+            if (!(opts & PO_NO_INHERIT_PROGRAM_DATA)) {
+                foreach string src in (keys PyObjRefused) {
+                    assertThrows("PYTHON-ERROR", "another Program's Python program", \c.callFunction(),
+                        ("py_object", src), src);
+                }
+            }
+            # the sandbox cannot change the host's Python state
+            assertThrows("PYTHON-ERROR", \c.callFunction(),
+                ("py_expr", "__import__('qore.__root__.Python.psi_mod', fromlist=['set_state']).set_state('sandbox')"));
+            assertThrows("PYTHON-ERROR", \c.callFunction(),
+                ("py_expr", "__import__('qore.__root__.Python.psi_mod', fromlist=['Cls']).Cls.set_static_state('sandbox')"));
+            assertEq("host", h.callFunction("get_state"));
+        }
+        # the refusals name what was refused
+        Program c = child(h, trusting());
+        assertThrows("PYTHON-ERROR", "static method 'Cls::static_state'", \c.callFunction(),
+            ("py_expr", "__import__('qore.__root__.Python.psi_mod', fromlist=['Cls']).Cls.static_state()"));
+        # unsandboxed Python code uses them
+        c = child(h);
+        foreach hash<auto> i in (PyRefused.pairIterator()) {
+            assertEq(i.value, c.callFunction("py_expr", i.key), i.key);
+        }
+        foreach hash<auto> i in (PyObjRefused.pairIterator()) {
+            assertEq(i.value, c.callFunction("py_object", i.key), i.key);
+        }
+    }
+
+    testDynamicCalls() {
+        Program h = host();
+        Program c = child(h, trusting());
+        assertThrows("PYTHON-ERROR", "another Program's Python program", \c.callFunction(), ("call_func",));
+        assertThrows("PYTHON-ERROR", "another Program's Python program", \c.callFunction(), ("call_func_args",));
+        assertEq("host", child(h).callFunction("call_func"));
+        assertEq("host", child(h).callFunction("call_func_args"));
+%ifdef NoReflection
+        testSkip("the reflection module is not available");
+%else
+        c = h.callFunction("child", PO_NEW_STYLE, trusting(), ChildSource + ReflectionSource);
+        foreach string f in (("reflect_func", "reflect_static", "reflect_new")) {
+            assertThrows("PYTHON-ERROR", "another Program's Python program", \c.callFunction(), (f,), f);
+        }
+        c = h.callFunction("child", PO_NEW_STYLE, NOTHING, ChildSource + ReflectionSource);
+        foreach string f in (("reflect_func", "reflect_static", "reflect_new")) {
+            assertEq("host", c.callFunction(f), f);
+        }
+%endif
     }
 
     testOwnImports() {

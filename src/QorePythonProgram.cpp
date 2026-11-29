@@ -536,6 +536,19 @@ int QorePythonProgram::checkSandboxedUse(const QorePythonProgram* owner, const c
             && caller_id == owner->qpgm_id) {
         return 0;
     }
+    return raiseIfSandboxed(what, class_name, method_name, xsink);
+}
+
+int QorePythonProgram::checkSandboxedUse(const QorePythonProgram* owner, const QorePythonProgram* caller,
+        const char* what, const char* class_name, const char* method_name, ExceptionSink* xsink) {
+    if (owner && caller && owner->qpgm_id != QORE_PYTHON_NO_PROGRAM_ID && caller->qpgm_id == owner->qpgm_id) {
+        return 0;
+    }
+    return raiseIfSandboxed(what, class_name, method_name, xsink);
+}
+
+int QorePythonProgram::raiseIfSandboxed(const char* what, const char* class_name, const char* method_name,
+        ExceptionSink* xsink) {
     // code that a sandbox governs never uses the Python state of another Program through the Python functions and
     // classes that it imported (fail closed, also if the calling code is unknown or its Program has no Python program
     // of its own)
@@ -6303,7 +6316,7 @@ QoreValue QorePythonProgram::execPythonStaticCFunctionMethod(const QoreMethod& m
     //printd(5, "QorePythonProgram::execPythonStaticCFunctionMethod() m: %s::%s() argcount: %d\n", meth.getClassName(),
     //    meth.getName(), args ? (int)args->size() : 0);
     QorePythonProgram* pypgm = QorePythonProgram::getPythonProgramFromMethod(meth, xsink);
-    if (checkSandboxedUse(pypgm, "static method", meth.getClassName(), meth.getName(), xsink)) {
+    if (!pypgm || checkSandboxedUse(pypgm, "static method", meth.getClassName(), meth.getName(), xsink)) {
         return QoreValue();
     }
     return pypgm->callCFunctionMethod(xsink, func, args);
@@ -6463,7 +6476,7 @@ void QorePythonProgram::execPythonConstructor(const QoreMethod& meth, PyObject* 
     QorePythonProgram* pypgm = QorePythonProgram::getPythonProgramFromMethod(meth, xsink);
     // also the constructor of a Qore class that inherits the Python class, which creates the Python object in the
     // Python program of the Python class
-    if (checkSandboxedUse(pypgm, "constructor", meth.getClassName(), nullptr, xsink)) {
+    if (!pypgm || checkSandboxedUse(pypgm, "constructor", meth.getClassName(), nullptr, xsink)) {
         return;
     }
     // set Qore program context for Qore APIs
@@ -6547,6 +6560,9 @@ void QorePythonProgram::execPythonDestructor(const QorePythonClass& thisclass, P
 QoreValue QorePythonProgram::execPythonIteratorNext(const QoreMethod& meth, const void* m, QoreObject* self,
         QorePythonPrivateData* pd, const QoreListNode* args, q_rt_flags_t rtflags, ExceptionSink* xsink) {
     QorePythonProgram* pypgm = QorePythonProgram::getPythonProgramFromMethod(meth, xsink);
+    if (!pypgm) {
+        return QoreValue();
+    }
     ValueHolder item(xsink);
     bool valid = false;
     {
@@ -6608,7 +6624,7 @@ QoreValue QorePythonProgram::execPythonIteratorValid(const QoreMethod& meth, con
 QoreValue QorePythonProgram::execPythonStaticMethod(const QoreMethod& meth, PyObject* m,
         const QoreListNode* args, q_rt_flags_t rtflags, ExceptionSink* xsink) {
     QorePythonProgram* pypgm = QorePythonProgram::getPythonProgramFromMethod(meth, xsink);
-    if (checkSandboxedUse(pypgm, "static method", meth.getClassName(), meth.getName(), xsink)) {
+    if (!pypgm || checkSandboxedUse(pypgm, "static method", meth.getClassName(), meth.getName(), xsink)) {
         return QoreValue();
     }
     return pypgm->callInternal(xsink, m, args);
@@ -6619,6 +6635,9 @@ QoreValue QorePythonProgram::execPythonNormalMethod(const QoreMethod& meth, PyOb
     //printd(5, "QorePythonProgram::execPythonNormalMethod() %s::%s() pyobj: %p: %d\n", meth.getClassName(),
     //    meth.getName(), m, m->ob_refcnt);
     QorePythonProgram* pypgm = QorePythonProgram::getPythonProgramFromMethod(meth, xsink);
+    if (!pypgm) {
+        return QoreValue();
+    }
     return pypgm->callInternal(xsink, m, args, 0, pd->get());
 }
 
@@ -6629,6 +6648,9 @@ QoreValue QorePythonProgram::execPythonNormalWrapperDescriptorMethod(const QoreM
     //    meth.getClassName(), meth.getName(), m, (Py_ssize_t)Py_REFCNT(m));
     assert(Py_REFCNT(m) > 0);
     QorePythonProgram* pypgm = QorePythonProgram::getPythonProgramFromMethod(meth, xsink);
+    if (!pypgm) {
+        return QoreValue();
+    }
     return pypgm->callWrapperDescriptorMethod(xsink, pd->get(), m, args);
 }
 
@@ -6638,6 +6660,9 @@ QoreValue QorePythonProgram::execPythonNormalMethodDescriptorMethod(const QoreMe
     //printd(5, "QorePythonProgram::execPythonNormalMethodDescriptorMethod() %s::%s() pyobj: %p: %zd\n",
     //    meth.getClassName(), meth.getName(), m, (Py_ssize_t)Py_REFCNT(m));
     QorePythonProgram* pypgm = QorePythonProgram::getPythonProgramFromMethod(meth, xsink);
+    if (!pypgm) {
+        return QoreValue();
+    }
     return pypgm->callMethodDescriptorMethod(xsink, pd->get(), m, args);
 }
 
@@ -6647,6 +6672,9 @@ QoreValue QorePythonProgram::execPythonNormalClassMethodDescriptorMethod(const Q
     //printd(5, "QorePythonProgram::execPythonNormalClassMethodDescriptorMethod() %s::%s() pyobj: %p: %d\n",
     //    meth.getClassName(), meth.getName(), m, m->ob_refcnt);
     QorePythonProgram* pypgm = QorePythonProgram::getPythonProgramFromMethod(meth, xsink);
+    if (!pypgm) {
+        return QoreValue();
+    }
     return pypgm->callClassMethodDescriptorMethod(xsink, pd->get(), m, args);
 }
 

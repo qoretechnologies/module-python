@@ -576,10 +576,16 @@ public:
         return PyUnicode_AsUTF8(obj);
     }
 
+    //! Returns the Python program of the class of a method; raises PYTHON-ERROR and returns nullptr if it has none
     DLLLOCAL static QorePythonProgram* getPythonProgramFromMethod(const QoreMethod& meth, ExceptionSink* xsink) {
         const QoreClass* cls = meth.getClass();
         assert(dynamic_cast<const QorePythonClass*>(cls));
-        return static_cast<const QorePythonClass*>(cls)->getPythonProgram();
+        QorePythonProgram* pypgm = static_cast<const QorePythonClass*>(cls)->getPythonProgram();
+        if (!pypgm) {
+            xsink->raiseException("PYTHON-ERROR", "cannot call %s::%s(): the class has no Python program",
+                meth.getClassName(), meth.getName());
+        }
+        return pypgm;
     }
 
     //! Returns the Python program for the functions and slots through which Python calls into Qore
@@ -642,6 +648,22 @@ public:
     */
     DLLLOCAL static int checkSandboxedUse(const QorePythonProgram* owner, const char* what, const char* class_name,
             const char* method_name, ExceptionSink* xsink);
+
+    //! Checks that Python code may use a static method of an imported Python class through the qore package
+    /** As checkSandboxedUse(), but the Program of the calling code is the Program of the Python program of the
+        calling Python code (@p caller): the Python entry points into Qore set the Program context of the method's
+        class before the call (issue #4330), so the location of the call is the class's Program
+
+        @param owner the Python program that imported the class
+        @param caller the Python program of the calling Python code
+    */
+    DLLLOCAL static int checkSandboxedUse(const QorePythonProgram* owner, const QorePythonProgram* caller,
+            const char* what, const char* class_name, const char* method_name, ExceptionSink* xsink);
+
+    //! Raises PYTHON-ERROR and returns -1 if a sandbox governs the running code (or if that cannot be determined), else
+    //! returns 0; for checkSandboxedUse()
+    DLLLOCAL static int raiseIfSandboxed(const char* what, const char* class_name, const char* method_name,
+            ExceptionSink* xsink);
 
     //! returns the number of fork() calls that made this process from the process that loaded the module
     DLLLOCAL static unsigned getForkGeneration() {
