@@ -916,26 +916,17 @@ auto sub get_bound() { return Python::restricted_caps::bound; }
 ", "restricted-parent");
             int po = PO_NO_UNCONTROLLED_APIS;
 
-            # an inherited constant: a bound method, a call reference that the trusted parent created, is a capability
+            # an inherited constant is a capability: a bound method, a call reference that the trusted parent created,
+            # and an object of a Python class.  The class is a builtin class that the python module created for the
+            # parent Program; the UNCONTROLLED_API domain of its methods is checked against the parent's options, not
+            # against the restricted code that calls them, so the object reaches the parent's Python runtime
+            # (qore#7543, as amended by qore 5193d7c164: before it, the method was refused here)
             hash<string, string> caps = {
                 "bound method constant": "auto sub go(string p) { auto f = Python::restricted_caps::bound; "
                     "return f(p); }",
+                "object constant": "auto sub go(string p) { auto o = Python::restricted_caps::toucher; "
+                    "return o.touch(p); }",
             };
-            # an inherited object constant is not: its class is a builtin class of the python module whose methods are
-            # in the uncontrolled-API domain, and a builtin method's domains are checked against the restrictions of
-            # the code that calls it, also when the call enters the Program of the class (qore#7543)
-            {
-                string object_code = "auto sub go(string p) { auto o = Python::restricted_caps::toucher; "
-                    "return o.touch(p); }";
-                assertThrows("INVALID-FUNCTION-ACCESS", "Toucher::touch.*UNCONTROLLED_API", \parent.callFunction(),
-                    ("run_child", po, object_code, (marker,)), "object constant: the method is refused");
-                assertFalse(is_file(marker), "object constant: the Python code did not run");
-                # the trusted parent calls the same method
-                assertTrue(parent.callFunction("run_child", 0, object_code, (marker,)),
-                    "object constant: unrestricted code calls the method");
-                assertTrue(is_file(marker), "object constant: unrestricted: the Python code ran");
-                unlink(marker);
-            }
             foreach hash<auto> c in (caps.pairIterator()) {
                 assertTrue(parent.callFunction("run_child", po, c.value, (marker,)), c.key);
                 assertTrue(is_file(marker), c.key + ": the capability ran");
