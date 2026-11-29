@@ -25,6 +25,10 @@
       %Program calls it (inherited %Python functions and classes excepted), and a library's own %Python program is
       documented as state shared by all of its callers; see @ref python_program_context
       (<a href="https://github.com/qoretechnologies/qore/issues/7394">issue 7394</a>)
+    - code that a sandbox governs is refused the imported %Python functions and the constructors and static methods of
+      the imported %Python classes that belong to the %Python program of another %Program, such as the ones that a child
+      %Program inherits from its parent, which ran in that %Program's %Python program with its %Python state; see
+      @ref python_program_context (<a href="https://github.com/qoretechnologies/qore/issues/7529">issue 7529</a>)
 
     <b>New Features and Enhancements:</b>
     - Added support for Python 3.12, 3.13, 3.14, 3.15, and 3.16 (tested with the first alpha release of 3.16)

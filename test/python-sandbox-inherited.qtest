@@ -1,0 +1,204 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+# The Python functions and classes that a Program imports belong to its Python program: code that a sandbox governs
+# is refused the imported functions and the constructors and static methods of the imported classes that belong to
+# another Program's Python program, such as the ones that a child Program inherits from its parent (qore#7529);
+# Python objects and call references that other code gives to the sandbox keep running where they were created, a
+# sandboxed Program's own imports work, and library code that loaded python keeps using its own imports
+
+%modern
+%no-child-restrictions
+%prepend-module-path "${SCRIPT_DIR}/../qlib"
+%append-module-path "${SCRIPT_DIR}/python-sandbox-inherited"
+
+%requires python
+%requires QUnit
+# the library is loaded by the host: library code that every Program shares
+%requires PsiPyLib
+
+%exec-class PythonSandboxInheritedTest
+
+class PythonSandboxInheritedTest inherits QUnit::Test {
+    public {
+        # the code of the host Program, which imports the Python symbols that its children inherit
+        const HostSource = "%requires python\n"
+            "object sub new_obj() { return new Python::psi_mod::Cls(); }\n"
+            "code sub get_func_ref() { return \\Python::psi_mod::get_state(); }\n"
+            "code sub get_closure() { return string sub () { return Python::psi_mod::get_state(); }; }\n"
+            "Program sub child(int opts, *SandboxManager sm, string src, *string path) {\n"
+            "    Program c(opts);\n"
+            "    if (sm) {\n"
+            "        c.setSandboxManager(sm);\n"
+            "    }\n"
+            "    if (path) {\n"
+            "        c.issueModuleCmd(\"python\", \"add-module-path \" + path);\n"
+            "    }\n"
+            "    c.parse(src, \"psi-child\");\n"
+            "    return c;\n"
+            "}\n";
+
+        # the code of the child Programs: each function uses inherited Python symbols in one way
+        const ChildSource = "%requires PsiPyLib\n"
+            "class Sub inherits Python::psi_mod::Cls {}\n"
+            "auto sub function() { return Python::psi_mod::get_state(); }\n"
+            "auto sub c_function() { return Python::math::sqrt(9.0); }\n"
+            "auto sub func_ref() { code c = \\Python::psi_mod::get_state(); return c(); }\n"
+            "auto sub constructor() { object o = new Python::psi_mod::Cls(); return o.get_where(); }\n"
+            "auto sub subclass_constructor() { Sub o(); return o.get_where(); }\n"
+            "auto sub static_method() { return Python::psi_mod::Cls::static_state(); }\n"
+            "auto sub class_method() { return Python::psi_mod::Cls::class_state(); }\n"
+            "auto sub c_static_method() { return Python::psi_mod::Cls::c_static_len(\"host\"); }\n"
+            "auto sub c_class_constructor() { object o = new Python::fractions::Fraction(1, 2); return o.__str__(); }\n"
+            "auto sub c_class_method() { return Python::fractions::Fraction::from_float(0.5).__str__(); }\n"
+            # a thread that the Program starts
+            "auto sub in_thread() {\n"
+            "    Queue q();\n"
+            "    background sub () {\n"
+            "        try {\n"
+            "            q.push(Python::psi_mod::get_state());\n"
+            "        } catch (hash<ExceptionInfo> ex) {\n"
+            "            q.push(ex.err);\n"
+            "        }\n"
+            "    }();\n"
+            "    return q.get();\n"
+            "}\n"
+            # Python values that other code gives the Program are capabilities
+            "auto sub given_obj(object o) { return o.get_where(); }\n"
+            "auto sub given_code(code c) { return c(); }\n"
+            # library code that loaded python uses its own imports
+            "auto sub lib_root() { return PsiPyLib::lib_root(16.0); }\n"
+            "auto sub lib_fraction() { return PsiPyLib::lib_fraction(1, 4); }\n";
+
+        # the code that the child Programs add to use Python symbols that they import themselves
+        const OwnSource = "%module-cmd(python) import psi_own\n"
+            "auto sub own_function() { return Python::psi_own::own_state(); }\n"
+            "auto sub own_constructor() { object o = new Python::psi_own::OwnCls(); return o.get(); }\n"
+            "auto sub own_static_method() { return Python::psi_own::OwnCls::static_own(); }\n";
+
+        # the calls refused to code that a sandbox governs, and their results for other code
+        const Refused = {
+            "function": "host",
+            "c_function": 3.0,
+            "func_ref": "host",
+            "constructor": "host",
+            "subclass_constructor": "host",
+            "static_method": "host",
+            "class_method": "host",
+            "c_static_method": 4,
+        };
+    }
+
+    constructor() : QUnit::Test("python sandbox inherited symbols", "1.0", \ARGV) {
+        addTestCase("sandboxed code is refused inherited Python functions and classes", \testSandboxedRefused());
+        addTestCase("unsandboxed code uses inherited Python functions and classes", \testUnsandboxed());
+        addTestCase("Python values given to sandboxed code run where they were created", \testGiven());
+        addTestCase("a sandboxed Program's own imports", \testOwnImports());
+        addTestCase("library code that loaded python uses its own imports for a sandboxed caller", \testLibrary());
+        addTestCase("a sandbox that refuses uncontrolled APIs refuses the calls", \testRestrictingSandbox());
+        addTestCase("sandboxed code without a Python program of its own is refused inherited Python symbols",
+            \testNoProgramData());
+        set_return_value(main());
+    }
+
+    private Program host() {
+        Program h(PO_NEW_STYLE | PO_NO_CHILD_PO_RESTRICTIONS);
+        h.loadModule("python");
+        h.issueModuleCmd("python", "add-module-path " + get_script_dir() + "python-sandbox-inherited");
+        h.issueModuleCmd("python", "import math");
+        h.issueModuleCmd("python", "import fractions");
+        h.issueModuleCmd("python", "import psi_mod");
+        h.parse(HostSource, "psi-host");
+        return h;
+    }
+
+    # returns a child Program of the host Program, which inherits the host's Python symbols
+    private Program child(Program h, *SandboxManager sm, int opts = PO_NEW_STYLE, bool own = False) {
+        return own
+            ? h.callFunction("child", opts, sm, ChildSource + OwnSource, get_script_dir() + "python-sandbox-inherited")
+            : h.callFunction("child", opts, sm, ChildSource);
+    }
+
+    # returns a sandbox that trusts the code that it governs to use uncontrolled APIs (Python)
+    private SandboxManager trusting() {
+        SandboxManager sm();
+        sm.setUncontrolledApiPolicy(True);
+        return sm;
+    }
+
+    testSandboxedRefused() {
+        Program h = host();
+        Program c = child(h, trusting());
+        foreach hash<auto> i in (Refused.pairIterator()) {
+            assertThrows("PYTHON-ERROR", "another Program's Python program", \c.callFunction(), (i.key,), i.key);
+        }
+        # also in a thread that the sandboxed code starts
+        assertEq("PYTHON-ERROR", c.callFunction("in_thread"));
+        # the classes of the Python program of another Program than the host's are refused as well
+        assertThrows("PYTHON-ERROR", "another Program's Python program", \c.callFunction(), ("c_class_constructor",));
+        assertThrows("PYTHON-ERROR", "another Program's Python program", \c.callFunction(), ("c_class_method",));
+    }
+
+    testUnsandboxed() {
+        Program h = host();
+        Program c = child(h);
+        foreach hash<auto> i in (Refused.pairIterator()) {
+            assertEq(i.value, c.callFunction(i.key), i.key);
+        }
+        assertEq("1/2", c.callFunction("c_class_constructor"));
+        assertEq("1/2", c.callFunction("c_class_method"));
+        assertEq("host", c.callFunction("in_thread"));
+    }
+
+    testGiven() {
+        Program h = host();
+        Program c = child(h, trusting());
+        # an object created by the host
+        assertEq("host", c.callFunction("given_obj", h.callFunction("new_obj")));
+        # a call reference to an imported Python function created by the host
+        assertEq("host", c.callFunction("given_code", h.callFunction("get_func_ref")));
+        # a closure of the host
+        assertEq("host", c.callFunction("given_code", h.callFunction("get_closure")));
+    }
+
+    testOwnImports() {
+        Program h = host();
+        Program c = child(h, trusting(), PO_NEW_STYLE, True);
+        assertEq("own", c.callFunction("own_function"));
+        assertEq("own", c.callFunction("own_constructor"));
+        assertEq("own", c.callFunction("own_static_method"));
+        # the inherited ones are still refused
+        assertThrows("PYTHON-ERROR", "another Program's Python program", \c.callFunction(), ("function",));
+    }
+
+    testLibrary() {
+        Program h = host();
+        Program c = child(h, trusting());
+        assertEq(4.0, c.callFunction("lib_root"));
+        assertEq("1/4/1/2", c.callFunction("lib_fraction"));
+    }
+
+    testRestrictingSandbox() {
+        Program h = host();
+        # a sandbox that refuses uncontrolled APIs refuses every use of Python
+        Program c = child(h, new SandboxManager());
+        foreach hash<auto> i in (Refused.pairIterator()) {
+            assertThrows("INVALID-FUNCTION-ACCESS", \c.callFunction(), (i.key,), i.key);
+        }
+    }
+
+    testNoProgramData() {
+        Program h = host();
+        # a sandboxed child without a Python program of its own is refused the inherited symbols (fail closed)
+        Program c = child(h, trusting(), PO_NEW_STYLE | PO_NO_INHERIT_PROGRAM_DATA);
+        foreach hash<auto> i in (Refused.pairIterator()) {
+            assertThrows("PYTHON-ERROR", "another Program's Python program", \c.callFunction(), (i.key,), i.key);
+        }
+        # without a sandbox, it uses them
+        c = child(h, NOTHING, PO_NEW_STYLE | PO_NO_INHERIT_PROGRAM_DATA);
+        foreach hash<auto> i in (Refused.pairIterator()) {
+            assertEq(i.value, c.callFunction(i.key), i.key);
+        }
+    }
+}

@@ -325,7 +325,8 @@ void QorePythonProgram::initForInterpreter(PyThreadState* python) {
 }
 
 QorePythonProgram::QorePythonProgram(QoreProgram* qpgm, QoreNamespace* pyns, ExceptionSink* xsink)
-        : qpgm(qpgm), pyns(pyns), save_object_callback(nullptr) {
+        : qpgm(qpgm), qpgm_id(qpgm ? qpgm->getProgramId() : QORE_PYTHON_NO_PROGRAM_ID), pyns(pyns),
+        save_object_callback(nullptr) {
     // the code of the interpreter on threads that Python creates is governed by the sandbox of the code that creates
     // the interpreter, which runs in the given Program
     sandbox = std::make_shared<QoreSandboxCapture>();
@@ -423,6 +424,7 @@ QorePythonProgram::QorePythonProgram(const QoreString& source_code, const QoreSt
 
     // use the parent Program object as the source for importing
     qpgm = getProgram();
+    qpgm_id = qpgm ? qpgm->getProgramId() : QORE_PYTHON_NO_PROGRAM_ID;
     owns_qore_program_ref = false;
     pyns = qpgm->findNamespace(QORE_PYTHON_NS_NAME);
     assert(pyns);
@@ -495,6 +497,7 @@ void QorePythonProgram::createQoreProgram() {
     QoreProgram* pgm = getProgram();
     QoreParseOptions parse_options = pgm ? pgm->getParseOptions() : QoreParseOptions();
     qpgm = new QoreProgram(parse_options);
+    qpgm_id = qpgm->getProgramId();
     owns_qore_program_ref = true;
     pyns = PNS->copy();
     qpgm->getRootNS()->addNamespace(pyns);
@@ -519,6 +522,35 @@ static bool qore_python_code_is_sandboxed() noexcept {
     } catch (...) {
         return true;
     }
+}
+
+int QorePythonProgram::checkSandboxedUse(const QorePythonProgram* owner, const char* what, const char* class_name,
+        const char* method_name, ExceptionSink* xsink) {
+    // the imported functions and classes of the Program of the calling code, which in the code of a library that
+    // loaded python is the library's own, are always allowed; the Program of the calling code is that of the location
+    // of the current call, as getProgram() is the Program of the class in the methods of an imported class, and
+    // qore_get_caller_program() skips the Programs of modules; a call reference or closure that another Program
+    // created runs as that Program's code
+    uint64_t caller_id;
+    if (owner && owner->qpgm_id != QORE_PYTHON_NO_PROGRAM_ID && qore_get_caller_program_id((size_t)0, caller_id)
+            && caller_id == owner->qpgm_id) {
+        return 0;
+    }
+    // code that a sandbox governs never uses the Python state of another Program through the Python functions and
+    // classes that it imported (fail closed, also if the calling code is unknown or its Program has no Python program
+    // of its own)
+    if (!qore_python_code_is_sandboxed()) {
+        return 0;
+    }
+    if (class_name) {
+        xsink->raiseException("PYTHON-ERROR", "code that a sandbox governs cannot use the %s '%s%s%s' of an imported "
+            "Python class, which belongs to another Program's Python program; create the Python imports in the Program "
+            "that uses them", what, class_name, method_name ? "::" : "", method_name ? method_name : "");
+    } else {
+        xsink->raiseException("PYTHON-ERROR", "code that a sandbox governs cannot use an imported %s, which belongs to "
+            "another Program's Python program; create the Python imports in the Program that uses them", what);
+    }
+    return -1;
 }
 
 //! returns the Python thread state that the current thread has attached and runs with, or nullptr if there is none
@@ -6271,6 +6303,9 @@ QoreValue QorePythonProgram::execPythonStaticCFunctionMethod(const QoreMethod& m
     //printd(5, "QorePythonProgram::execPythonStaticCFunctionMethod() m: %s::%s() argcount: %d\n", meth.getClassName(),
     //    meth.getName(), args ? (int)args->size() : 0);
     QorePythonProgram* pypgm = QorePythonProgram::getPythonProgramFromMethod(meth, xsink);
+    if (checkSandboxedUse(pypgm, "static method", meth.getClassName(), meth.getName(), xsink)) {
+        return QoreValue();
+    }
     return pypgm->callCFunctionMethod(xsink, func, args);
 }
 
@@ -6373,7 +6408,7 @@ QoreValue QorePythonProgram::execPythonCFunction(const void* id, const QoreListN
         ExceptionSink* xsink) {
     //printd(5, "QorePythonProgram::execPythonCFunction() argcount: %d\n", args ? (int)args->size() : 0);
     FunctionTable::CallHelper fch(id, xsink);
-    if (!fch.owner) {
+    if (!fch.owner || checkSandboxedUse(fch.owner, "Python function", nullptr, nullptr, xsink)) {
         return QoreValue();
     }
     return fch.owner->callCFunctionMethod(xsink, fch.func, args);
@@ -6383,7 +6418,7 @@ QoreValue QorePythonProgram::execPythonFunction(const void* id, const QoreListNo
         ExceptionSink* xsink) {
     //printd(5, "QorePythonProgram::execPythonFunction() argcount: %d\n", args ? (int)args->size() : 0);
     FunctionTable::CallHelper fch(id, xsink);
-    if (!fch.owner) {
+    if (!fch.owner || checkSandboxedUse(fch.owner, "Python function", nullptr, nullptr, xsink)) {
         return QoreValue();
     }
     return fch.owner->callFunctionObject(xsink, fch.func, args);
@@ -6426,6 +6461,11 @@ QoreValue QorePythonProgram::callCFunctionMethod(ExceptionSink* xsink, PyObject*
 void QorePythonProgram::execPythonConstructor(const QoreMethod& meth, PyObject* pycls, QoreObject* self,
     const QoreListNode* args, q_rt_flags_t rtflags, ExceptionSink* xsink) {
     QorePythonProgram* pypgm = QorePythonProgram::getPythonProgramFromMethod(meth, xsink);
+    // also the constructor of a Qore class that inherits the Python class, which creates the Python object in the
+    // Python program of the Python class
+    if (checkSandboxedUse(pypgm, "constructor", meth.getClassName(), nullptr, xsink)) {
+        return;
+    }
     // set Qore program context for Qore APIs
     QoreExternalProgramContextHelper pch(xsink, pypgm->qpgm);
     if (*xsink) {
@@ -6568,6 +6608,9 @@ QoreValue QorePythonProgram::execPythonIteratorValid(const QoreMethod& meth, con
 QoreValue QorePythonProgram::execPythonStaticMethod(const QoreMethod& meth, PyObject* m,
         const QoreListNode* args, q_rt_flags_t rtflags, ExceptionSink* xsink) {
     QorePythonProgram* pypgm = QorePythonProgram::getPythonProgramFromMethod(meth, xsink);
+    if (checkSandboxedUse(pypgm, "static method", meth.getClassName(), meth.getName(), xsink)) {
+        return QoreValue();
+    }
     return pypgm->callInternal(xsink, m, args);
 }
 

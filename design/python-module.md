@@ -451,8 +451,8 @@ Python 3.12 has similar TSS issues but different internal structures:
 
 `QorePythonProgram::getContext()` returns the Python program that Qore code which names no `PythonProgram` object
 uses (the static methods of `PythonProgram`, the module commands), in this order (the Python functions and classes
-imported into Qore run in the Python program that imported them, also when an inheriting child Program uses them;
-their use by sandboxed code is qore#7529):
+imported into Qore run in the Python program that imported them, also when an inheriting child Program uses them; see
+"Use of imported Python functions and classes by sandboxed code" for their use by sandboxed code):
 
 1. the program of the interpreter that runs on the thread (`getThreadContext()`): the program set by
    `QorePythonHelper` (`python_u_tld_key`) when the thread's attached Python state is in its interpreter, else the
@@ -504,6 +504,27 @@ only the ID of the function (never reused) in the function table of the live Pyt
 
 The table holds only the functions of live programs, so a process that creates and deletes Programs that import
 Python functions does not keep memory for them.
+
+## Use of imported Python functions and classes by sandboxed code
+
+An imported Python function or class runs in the Python program that imported it (its owner: the function table entry
+of the function, `QorePythonClass::getPythonProgram()` for a class), also when a child Program that inherits it calls
+it.  Code that a sandbox governs must not use another Program's Python state that way (qore#7529):
+`QorePythonProgram::checkSandboxedUse()` raises `PYTHON-ERROR` in `execPythonFunction()`, `execPythonCFunction()`,
+`execPythonConstructor()` (also for a Qore class that inherits the Python class), `execPythonStaticMethod()` (static
+methods and class methods) and `execPythonStaticCFunctionMethod()` unless the Program of the calling code owns the
+Python program, or no sandbox governs the code (`QoreSandboxCapture`, as for `getContext()`; fail closed if it cannot
+be determined, or if the calling code is unknown).
+
+The Program of the calling code is the Program of the location of the current call
+(`qore_get_caller_program_id(0, id)`), compared with the ID of the Program of the owner's `qpgm`, which is kept in
+`qpgm_id` as `qpgm` is cleared when the owner is deleted.  It is neither `getProgram()`, which in the methods of an
+imported class (constructors and static methods included) is the Program of the class, i.e. the owner's, nor
+`qore_get_caller_program()`, which skips the Programs of modules: library code that loaded python calls its own imports
+for a sandboxed caller, which must stay allowed.  A call reference or closure that another Program created runs as
+that Program's code, so the Python values that other code gives to sandboxed code stay capabilities; the methods of
+Python objects are not checked, as sandboxed code can only get such objects from other code (or as inherited
+constants, which are capabilities as well).  Test: `test/python-sandbox-inherited.qtest`.
 ## Persistent references released during the deletion of a program
 
 A Python object that Qore code holds (`QorePythonPersistentReferenceHolder`, ex: the Python exception kept in a Qore
