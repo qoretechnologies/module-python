@@ -26,10 +26,15 @@ shift 3
 BASE_VERSION=${VERSION%%[a-z]*}
 TARBALL=Python-${VERSION}.tar.xz
 
-export DEBIAN_FRONTEND=noninteractive
-apt-get update
-apt-get install -y --no-install-recommends ca-certificates curl xz-utils make gcc pkg-config libffi-dev zlib1g-dev \
-    libssl-dev libbz2-dev liblzma-dev libsqlite3-dev
+# The Ubuntu test image supplies these packages. Check before downloading CPython since configure
+# can silently omit standard library extensions when a development package is missing.
+for package in ca-certificates curl xz-utils make gcc pkg-config libffi-dev zlib1g-dev \
+    libssl-dev libbz2-dev liblzma-dev libsqlite3-dev; do
+    if [ "$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null)" != installed ]; then
+        echo "CPython build requires $package in the Ubuntu test image" >&2
+        exit 1
+    fi
+done
 
 WORK_DIR=$(mktemp -d)
 trap 'rm -rf "${WORK_DIR}"' EXIT
