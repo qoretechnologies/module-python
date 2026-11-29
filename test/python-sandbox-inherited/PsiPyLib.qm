@@ -1,0 +1,31 @@
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+# library code that loads python and imports Python functions and classes itself: its code uses its own imports, also
+# for a caller that a sandbox governs
+%modern
+%requires python
+
+%module-cmd(python) import fractions.Fraction
+%module-cmd(python) import math.sqrt
+
+module PsiPyLib {
+    version = "1.0";
+    desc = "test library that imports Python symbols of its own";
+    author = "Qore Technologies, s.r.o.";
+    url = "https://qore.org";
+    license = "MIT";
+}
+
+public namespace PsiPyLib {
+#! calls a Python function that the library imported
+public float sub lib_root(float f) {
+    return Python::math::sqrt(f);
+}
+
+#! creates an object of a Python class that the library imported and calls a static method of the class
+public string sub lib_fraction(int n, int d) {
+    object o = new Python::fractions::Fraction(n, d);
+    return o.__str__() + "/" + Python::fractions::Fraction::from_float(0.5).__str__();
+}
+}

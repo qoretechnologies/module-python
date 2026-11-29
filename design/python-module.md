@@ -451,8 +451,8 @@ Python 3.12 has similar TSS issues but different internal structures:
 
 `QorePythonProgram::getContext()` returns the Python program that Qore code which names no `PythonProgram` object
 uses (the static methods of `PythonProgram`, the module commands), in this order (the Python functions and classes
-imported into Qore run in the Python program that imported them, also when an inheriting child Program uses them;
-their use by sandboxed code is qore#7529):
+imported into Qore run in the Python program that imported them, also when an inheriting child Program uses them; see
+"Use of imported Python functions and classes by sandboxed code" for their use by sandboxed code):
 
 1. the program of the interpreter that runs on the thread (`getThreadContext()`): the program set by
    `QorePythonHelper` (`python_u_tld_key`) when the thread's attached Python state is in its interpreter, else the
@@ -504,6 +504,41 @@ only the ID of the function (never reused) in the function table of the live Pyt
 
 The table holds only the functions of live programs, so a process that creates and deletes Programs that import
 Python functions does not keep memory for them.
+
+## Use of imported Python functions and classes by sandboxed code
+
+An imported Python function or class runs in the Python program that imported it (its owner: the function table entry
+of the function, `QorePythonClass::getPythonProgram()` for a class), also when a child Program that inherits it calls
+it.  Code that a sandbox governs must not use another Program's Python state that way (qore#7529):
+`QorePythonProgram::checkSandboxedUse()` raises `PYTHON-ERROR` in `execPythonFunction()`, `execPythonCFunction()`,
+`execPythonConstructor()` (also for a Qore class that inherits the Python class), `execPythonStaticMethod()` (static
+methods and class methods), `execPythonStaticCFunctionMethod()` and, for Python code that reaches an imported class
+through the `qore` package, `PythonQoreClass::exec_qore_static_method()` (also a static method called through a Python
+object without a Qore object) unless the Program of the calling code owns the
+Python program, or no sandbox governs the code (`QoreSandboxCapture`, as for `getContext()`; fail closed if it cannot
+be determined, or if the calling code is unknown).
+
+The Program of the calling code is the Program of the location of the current call
+(`qore_get_caller_program_id(0, id)`), compared with the ID of the Program of the owner's `qpgm`, which is kept in
+`qpgm_id` as `qpgm` is cleared when the owner is deleted.  It is neither `getProgram()`, which in the methods of an
+imported class (constructors and static methods included) is the Program of the class, i.e. the owner's, nor
+`qore_get_caller_program()`, which skips the Programs of modules: library code that loaded python calls its own imports
+for a sandboxed caller, which must stay allowed.  A call reference or closure that another Program created runs as
+that Program's code, so the Python values that other code gives to sandboxed code stay capabilities.
+
+`exec_qore_static_method()` sets the Program context of the method's class (#4330) before it records the location of
+the call (`QorePythonStackLocationHelper`), so the location is in the class's Program, i.e. the owner's, and the check
+in `execPythonStaticMethod()` would allow the call: it checks first, with the overload of `checkSandboxedUse()` that
+takes the Python program of the calling Python code (`getContextOrRaisePython()`).  Constructors and functions called
+from Python keep the context of the calling Python program's Program, so the location check applies to them.
+
+The normal methods of Python objects are not checked: sandboxed code gets such objects only from other code or as
+inherited constants, which are capabilities.  A Python object is a capability for its whole Python program, not only
+for its methods: introspection (`__class__`, the `__globals__` of its methods, `__builtins__`) reaches the program's
+other objects, modules and functions, which run in that program; whether inherited object constants should be
+restricted further is pending a decision (qore#7543 as amended makes them capabilities).  Static methods are
+operations of the class and are refused also through an object of the class (`execPythonStaticMethod()` does not
+distinguish the two).  Test: `test/python-sandbox-inherited.qtest`.
 ## Persistent references released during the deletion of a program
 
 A Python object that Qore code holds (`QorePythonPersistentReferenceHolder`, ex: the Python exception kept in a Qore
