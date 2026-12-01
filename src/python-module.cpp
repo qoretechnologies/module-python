@@ -63,11 +63,11 @@ void python_qore_module_desc(QoreModuleInfo& mod_info) {
     mod_info.ns_init = python_module_ns_init;
     mod_info.del = python_module_delete;
     mod_info.parse_cmd = python_module_parse_cmd;
-#if QORE_MODULE_API_MINOR >= 3
+#ifdef QORE_PYTHON_HAS_COMMAND_CONTEXT
     // every command is classified in python_module_parse_cmd() by the restrictions of the code that issues it; the
-    // field exists only in a library that implements module API 2.3 (a library that implements an earlier API creates
-    // the struct without it)
-    if (is_module_api_supported(2, 3)) {
+    // field exists from module API 2.3, so it is set only when the loading library supports the API this module was
+    // built for (see the QoreModuleInfo::cmd_caller_aware docs; a library supports only its current API: qore#8189)
+    if (is_module_api_supported(QORE_MODULE_API_MAJOR, QORE_MODULE_API_MINOR)) {
         mod_info.cmd_caller_aware = true;
     }
 #endif
@@ -1247,7 +1247,7 @@ static void python_module_parse_cmd(const QoreString& cmd, ExceptionSink* xsink)
     // Python code is not subject to Qore's restrictions, so every command, which gives access to Python, is an
     // uncontrolled API, like the Python classes and functions that the module imports, and "parse" also parses code at
     // runtime
-#if QORE_MODULE_API_MINOR >= 3
+#ifdef QORE_PYTHON_HAS_COMMAND_CONTEXT
     // the restrictions are those of the code that issues the command, never those of the Program that it applies to
     // (getProgram()): restricted code could otherwise issue a command to a Program that is more permissive, and
     // unrestricted code is allowed to issue commands to a restricted Program

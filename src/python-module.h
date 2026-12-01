@@ -51,6 +51,12 @@
 
 //! the name of the module
 #define QORE_PYTHON_MODULE_NAME "python"
+
+// module API 2.3 (qore#5699): module commands are judged by the restrictions of the code that issues them
+#if QORE_MODULE_API_MAJOR > 2 || (QORE_MODULE_API_MAJOR == 2 && QORE_MODULE_API_MINOR >= 3)
+#define QORE_PYTHON_HAS_COMMAND_CONTEXT 1
+#endif
+
 //! the name of the main Python namespace in Qore
 #define QORE_PYTHON_NS_NAME "Python"
 //! the name of the language in stack traces
