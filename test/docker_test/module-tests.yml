@@ -1,0 +1,119 @@
+stages:
+  - test
+  - report
+
+# Platform jobs report their own status. The parent pipeline reports the overall result.
+.github-status:
+  script:
+    - |
+        # usage: github_status <state> <context> <target URL>
+        github_status() {
+            curl -sS --fail-with-body --retry 3 \
+                "https://api.github.com/repos/qoretechnologies/${REPO_NAME}/statuses/${CI_COMMIT_SHA}" \
+                -X POST --oauth2-bearer "${GITHUB_ACCESS_TOKEN}" -H "Content-Type: application/json" \
+                -d "{\"state\": \"$1\", \"context\": \"$2\", \"description\": \"Gitlab CI\", \"target_url\": \"$3\"}"
+        }
+
+default:
+  interruptible: true
+  tags:
+    - k8s
+    - amd64
+  before_script:
+    # GitLab 19.3+ supplies a job-only retry count. A fresh child starts at zero,
+    # including when the parent bridge was retried and reacquired the resource.
+    - |
+        if [ "${CI_JOB_RETRY_COUNT:-missing}" != 0 ]; then
+          echo "Retry module-tests in the parent pipeline to rerun the matrix: $MODULE_PARENT_URL" >&2
+          exit 1
+        fi
+    # a test job of a develop push whose tree already passed every test job reports success and ends here
+    - . test/docker_test/tree-tested-skip.sh
+    - !reference [.github-status, script]
+    # the job runs and reports its result even if the pending state cannot be set
+    - github_status pending "${REPO_NAME}/${CI_JOB_NAME}" "${CI_JOB_URL}" || echo "cannot set the GitHub status" >&2
+    - set +e
+
+variables:
+  REPO_NAME: module-python
+
+# Reuse successful tests only for a push to develop with an identical Git tree (as in module-ncurses 73d328c and
+# module-pgsql 251bac2): tree-already-tested.py finds a successful pipeline in which every test job passed for the
+# commit or for a parent with the same tree (a merged pull request branch), and each test job then sources
+# tree-tested-skip.sh, which reports the job's success to GitHub with a link to that pipeline and ends the job.  The
+# github-status-* jobs still set the pipeline's GitHub status.  Missing/incomplete API evidence runs every test job in
+# full; QORE_CI_FORCE_FULL=1 forces it.  The REQUIRED_JOBS of tree-already-tested.py must list every test job
+# (test/test_tree_tested.py checks it).
+tree-already-tested:
+  stage: .pre
+  image: $CI_REGISTRY/infrastructure/qore-test-base/qore-test-base:develop
+  before_script: []
+  variables:
+    GIT_DEPTH: "3"
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "develop" && $MODULE_PARENT_SOURCE == "push" && $QORE_CI_FORCE_FULL != "1"'
+  script:
+    - python3 -B -W error test/docker_test/test_squash_head.py
+    - python3 test/docker_test/tree-already-tested.py
+  artifacts:
+    reports:
+      dotenv: tree-tested.env
+
+.test-ubuntu:
+  stage: test
+  needs: [{job: tree-already-tested, optional: true}]
+  image: $CI_REGISTRY/infrastructure/qore-test-base/qore-test-base:develop
+  script:
+    - |
+        if python3 test/test_tree_tested.py && test/docker_test/test-ubuntu.sh; then
+          github_status success "${REPO_NAME}/${CI_JOB_NAME}" "${CI_JOB_URL}"
+          exit 0
+        else
+          github_status failure "${REPO_NAME}/${CI_JOB_NAME}" "${CI_JOB_URL}"
+          exit 1
+        fi
+
+test-ubuntu:
+  extends: .test-ubuntu
+
+# Python versions that the images do not provide: test/docker_test/test-ubuntu.sh builds CPython from the python.org
+# source release (version and SHA-256 of Python-<version>.tar.xz) before building and testing the module; 3.11 is the
+# minimum supported version
+test-ubuntu-python3.11:
+  extends: .test-ubuntu
+  variables:
+    PYTHON_SRC_VERSION: "3.11.17"
+    PYTHON_SRC_SHA256: "bfb74ad39efae27cda510f134ab408e00f9992c56851cfc0b1cdb5646da11599"
+
+test-ubuntu-python3.15:
+  extends: .test-ubuntu
+  variables:
+    PYTHON_SRC_VERSION: "3.15.1"
+    PYTHON_SRC_SHA256: "673ae7232d84c894729882c8257d300ef2d26523911bfd3917ec8ce7f526f99b"
+
+test-ubuntu-python3.15t:
+  extends: .test-ubuntu
+  variables:
+    PYTHON_SRC_VERSION: "3.15.1"
+    PYTHON_SRC_SHA256: "673ae7232d84c894729882c8257d300ef2d26523911bfd3917ec8ce7f526f99b"
+    PYTHON_SRC_CONFIGURE: "--disable-gil"
+
+test-ubuntu-python3.16:
+  extends: .test-ubuntu
+  variables:
+    PYTHON_SRC_VERSION: "3.16.0a1"
+    PYTHON_SRC_SHA256: "dcaa9029436b723e33412c68ca17f0130be73058e47a3a7c049cb8cdf6034ee9"
+
+test-alpine:
+  stage: test
+  needs: [{job: tree-already-tested, optional: true}]
+  image: $CI_REGISTRY/infrastructure/qore-test-base/qore-test-base:develop-alpine
+  script:
+    - |
+        if python3 test/test_tree_tested.py && test/docker_test/test-alpine.sh; then
+          github_status success "${REPO_NAME}/${CI_JOB_NAME}" "${CI_JOB_URL}"
+          exit 0
+        else
+          github_status failure "${REPO_NAME}/${CI_JOB_NAME}" "${CI_JOB_URL}"
+          exit 1
+        fi
