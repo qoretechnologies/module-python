@@ -9,7 +9,7 @@
 # ("${REPO_NAME}/${CI_JOB_NAME}"); the pipeline's "${REPO_NAME}" context is set by
 # the github-status-* jobs of .gitlab-ci.yml, which do not source this file.
 
-if [ "${CI_COMMIT_BRANCH:-}" != develop ] || [ "${CI_PIPELINE_SOURCE:-}" != push ] \
+if [ "${CI_COMMIT_BRANCH:-}" != develop ] || [ "${MODULE_PARENT_SOURCE:-${CI_PIPELINE_SOURCE:-}}" != push ] \
         || [ "${QORE_CI_FORCE_FULL:-}" = 1 ] || [ "${QORE_TREE_TESTED_CHECKED:-}" != 1 ]; then
     return 0
 fi
