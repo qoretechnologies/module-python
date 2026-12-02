@@ -2,11 +2,7 @@ stages:
   - test
   - report
 
-# GitHub statuses: each job reports its own result in the "${REPO_NAME}/<job>" context, and the result of the pipeline
-# is reported once in the "${REPO_NAME}" context, which the branch protection of the GitHub repository requires: it is
-# set to pending before the jobs run (.pre stage) and to success or failure when all of them have ended (report
-# stage), so that the job that ends last cannot overwrite the result of another; when a failed job is retried and
-# passes, the on_success job of the report stage runs and sets it to success
+# Platform jobs report their own status. The parent pipeline reports the overall result.
 .github-status:
   script:
     - |
@@ -24,6 +20,13 @@ default:
     - k8s
     - amd64
   before_script:
+    # GitLab 19.3+ supplies a job-only retry count. A fresh child starts at zero,
+    # including when the parent bridge was retried and reacquired the resource.
+    - |
+        if [ "${CI_JOB_RETRY_COUNT:-missing}" != 0 ]; then
+          echo "Retry module-tests in the parent pipeline to rerun the matrix: $MODULE_PARENT_URL" >&2
+          exit 1
+        fi
     # a test job of a develop push whose tree already passed every test job reports success and ends here
     - . test/docker_test/tree-tested-skip.sh
     - !reference [.github-status, script]

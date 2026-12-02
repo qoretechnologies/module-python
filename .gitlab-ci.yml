@@ -24,7 +24,7 @@ default:
 variables:
   REPO_NAME: module-python
 
-# The bridge holds the lock until every platform job in the child has finished.
+# Retry this bridge to acquire the matrix lock and create a fresh child pipeline.
 module-tests:
   stage: test
   interruptible: true
@@ -34,6 +34,7 @@ module-tests:
       artifacts: false
   variables:
     MODULE_PARENT_SOURCE: $CI_PIPELINE_SOURCE
+    MODULE_PARENT_URL: $CI_PIPELINE_URL
   trigger:
     include:
       - local: /test/docker_test/module-tests.yml
