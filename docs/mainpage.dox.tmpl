@@ -88,10 +88,39 @@ Program child(PO_NEW_STYLE | PO_NO_UNCONTROLLED_APIS | PO_NO_INHERIT_SYSTEM_CONS
 
     The %Python functions and classes that a %Program imports belong to the %Python program that imported them and
     run in it, also when a child %Program that inherits them uses them: an inherited %Python function or class runs in
-    the interpreter of the %Program that imported it, with that %Program's %Python state.  To give a %Program that a
-    sandbox governs %Python functionality, create the %Python objects and imports in that %Program itself rather than
-    letting it inherit them from its parent; the use of inherited %Python symbols by code that a sandbox governs is
-    addressed separately (<a href="https://github.com/qoretechnologies/qore/issues/7529">issue 7529</a>).
+    the interpreter of the %Program that imported it, with that %Program's %Python state.  Code that a sandbox governs
+    is therefore refused the imported %Python functions and the constructors and static methods of the imported
+    %Python classes of another %Program's %Python program (a \c PYTHON-ERROR exception is raised), also through a call
+    reference that it creates, in a %Qore class that inherits such a %Python class, in the threads that it starts and in
+    its own %Python code, which reaches them through the \c qore package (ex: the static and class methods of an
+    inherited class imported from \c qore.__root__):
+    - the %Python functions and classes that the %Program of the calling code imported itself work, also in the code of
+      a library (a module) that loads the module and imports them in its own %Program, which keeps using its own
+      imports for a caller that a sandbox governs
+    - %Python objects, call references and closures that other code gives to the sandboxed code, and the %Python
+      objects that it inherits as constants, are capabilities, as described above: they run where they were created.
+      A %Python object is a capability for the whole %Python program that it belongs to, not only for its methods:
+      through %Python's introspection (ex: \c __class__, the \c __globals__ of its methods, \c __builtins__), code
+      that has the object can reach the other objects, modules and functions of that %Python program and run them
+      there, with that program's %Python state; give code that a sandbox governs only %Python objects of a %Python
+      program that it may use.  The static methods of a %Python class are operations of the class, not of an object:
+      they are refused also when they are called through an object of the class
+    - code that no sandbox governs, such as that of an unsandboxed child %Program, uses the inherited functions and
+      classes as before
+
+    To give a %Program that a sandbox governs %Python functionality, create the %Python objects and imports in that
+    %Program itself rather than letting it inherit them from its parent.
+
+    @par Example
+    @code{.py}
+%module-cmd(python) import math
+SandboxManager sm();
+sm.setUncontrolledApiPolicy(True);
+Program child(PO_NEW_STYLE);
+child.setSandboxManager(sm);
+# PYTHON-ERROR when called: math::sqrt() belongs to the parent's Python program
+child.parse("float sub root(float f) { return Python::math::sqrt(f); }", "child");
+    @endcode
 
     The arguments and the result of a %Qore function, method or callable that %Python code calls are converted in the
     interpreter of the calling %Python code, also when the callable belongs to another %Program.  %Python code whose

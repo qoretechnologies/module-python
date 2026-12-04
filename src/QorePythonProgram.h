@@ -56,6 +56,9 @@ class PythonQoreClass;
 //! do not import module attributes as constants
 #define IF_NO_CONSTANTS (1 << 2)
 
+//! no Program ID (see QorePythonProgram::qpgm_id)
+#define QORE_PYTHON_NO_PROGRAM_ID (~static_cast<qore_program_id_t>(0))
+
 //! best guess at the ratio of stack size / x = python recursion limit to avoid crashes
 constexpr int PYTHON_LARGE_STACK_FACTOR = 10 * 1024;
 constexpr int PYTHON_SMALL_STACK_FACTOR = 6 * 1024;
@@ -573,10 +576,16 @@ public:
         return PyUnicode_AsUTF8(obj);
     }
 
+    //! Returns the Python program of the class of a method; raises PYTHON-ERROR and returns nullptr if it has none
     DLLLOCAL static QorePythonProgram* getPythonProgramFromMethod(const QoreMethod& meth, ExceptionSink* xsink) {
         const QoreClass* cls = meth.getClass();
         assert(dynamic_cast<const QorePythonClass*>(cls));
-        return static_cast<const QorePythonClass*>(cls)->getPythonProgram();
+        QorePythonProgram* pypgm = static_cast<const QorePythonClass*>(cls)->getPythonProgram();
+        if (!pypgm) {
+            xsink->raiseException("PYTHON-ERROR", "cannot call %s::%s(): the class has no Python program",
+                meth.getClassName(), meth.getName());
+        }
+        return pypgm;
     }
 
     //! Returns the Python program for the functions and slots through which Python calls into Qore
@@ -621,6 +630,41 @@ public:
     //! Returns getContext(), or raises a Qore \c PYTHON-ERROR exception and returns nullptr if there is none
     DLLLOCAL static QorePythonProgram* getContextOrRaise(ExceptionSink* xsink);
 
+    //! Checks that the running code may use an imported Python function, constructor or static method
+    /** Code that a sandbox governs may use only the imported Python functions and the constructors and static methods
+        of the imported Python classes of the Python programs of the Program of the calling code (the Program of the
+        location of the current call: in the methods of an imported class, getProgram() is the Program of the class):
+        the ones of another Program's Python program, such as the ones that a child Program inherits from its parent,
+        would run in that Python program, with its Python state (qore#7529).  Python objects that other code gives to
+        the running code are capabilities and are not checked here.
+
+        @param owner the Python program that imported the function or class
+        @param what a description of what is used, for the exception (ex: "Python function", "constructor")
+        @param class_name the name of the class of the constructor or static method used, nullptr for a function
+        @param method_name the name of the static method used, nullptr for a constructor or function
+        @param xsink raises \c PYTHON-ERROR if the use is refused
+
+        @return 0 if the use is allowed, -1 if it is refused (an exception is raised)
+    */
+    DLLLOCAL static int checkSandboxedUse(const QorePythonProgram* owner, const char* what, const char* class_name,
+            const char* method_name, ExceptionSink* xsink);
+
+    //! Checks that Python code may use a static method of an imported Python class through the qore package
+    /** As checkSandboxedUse(), but the Program of the calling code is the Program of the Python program of the
+        calling Python code (@p caller): the Python entry points into Qore set the Program context of the method's
+        class before the call (issue #4330), so the location of the call is the class's Program
+
+        @param owner the Python program that imported the class
+        @param caller the Python program of the calling Python code
+    */
+    DLLLOCAL static int checkSandboxedUse(const QorePythonProgram* owner, const QorePythonProgram* caller,
+            const char* what, const char* class_name, const char* method_name, ExceptionSink* xsink);
+
+    //! Raises PYTHON-ERROR and returns -1 if a sandbox governs the running code (or if that cannot be determined), else
+    //! returns 0; for checkSandboxedUse()
+    DLLLOCAL static int raiseIfSandboxed(const char* what, const char* class_name, const char* method_name,
+            ExceptionSink* xsink);
+
     //! returns the number of fork() calls that made this process from the process that loaded the module
     DLLLOCAL static unsigned getForkGeneration() {
         return fork_generation;
@@ -652,6 +696,8 @@ protected:
     PyObject* builtin_dict = nullptr;
     //! each Python program object must have a corresponding Qore program object for Qore class generation
     QoreProgram* qpgm = nullptr;
+    //! the ID of the Program of qpgm, which is kept when qpgm is cleared (see checkSandboxedUse())
+    qore_program_id_t qpgm_id = QORE_PYTHON_NO_PROGRAM_ID;
     //! Python namespace ptr
     QoreNamespace* pyns = nullptr;
     //! module context when importing Python modules to Qore

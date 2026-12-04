@@ -873,7 +873,13 @@ PyObject* PythonQoreClass::exec_qore_static_method(const QoreMethod& m, PyObject
     if (!qore_python_pgm) {
         return nullptr;
     }
-    {
+    // the static and class methods of an imported Python class run in the Python program that imported it: Python
+    // code that a sandbox governs may use only those of its own Program's Python programs (qore#7529); the check is
+    // made here, with the Python program of the calling Python code, as the location of the call recorded below is in
+    // the Program of the method's class
+    const QorePythonClass* pycls = dynamic_cast<const QorePythonClass*>(m.getClass());
+    if (!pycls || !QorePythonProgram::checkSandboxedUse(pycls->getPythonProgram(), qore_python_pgm, "static method",
+            m.getClassName(), m.getName(), &xsink)) {
         // issue #4330: get Qore program from method if possible
         QoreProgram* pgm = m.getClass()->getProgram();
         if (!pgm) {
