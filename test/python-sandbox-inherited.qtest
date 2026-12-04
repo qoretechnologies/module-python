@@ -172,6 +172,11 @@ class PythonSandboxInheritedTest inherits QUnit::Test {
     private SandboxManager trusting() {
         SandboxManager sm();
         sm.setUncontrolledApiPolicy(True);
+        # the python module applies neither the file-system nor the network policy of a sandbox, so a sandbox that allows
+        # uncontrolled APIs but restricts either refuses the module's APIs (qore#7832 step 1): a host that trusts the
+        # code with Python opens both
+        sm.setFilesystemDefaultPolicy(True);
+        sm.setNetworkDefaultPolicy(True);
         return sm;
     }
 
