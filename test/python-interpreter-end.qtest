@@ -28,6 +28,9 @@ class PythonInterpreterEndTest inherits QUnit::Test {
         addTestCase("the finalizing thread has the identifier of the ended threading main thread", \threadingMainThreadEnded());
         addTestCase("a daemon thread still runs when the interpreter is destroyed", \daemonThreadAtEnd());
         addTestCase("a non-daemon thread still runs when the interpreter is destroyed", \nonDaemonThreadAtEnd());
+        addTestCase("a warning names the non-daemon threads that the deletion waits for", \warnNonDaemonThreads());
+        addTestCase("no warning when no thread is waited for", \noWarningWithoutWaitedThreads());
+        addTestCase("a failure to warn is reported and the deletion continues", \warningFailureContinues());
         set_return_value(main());
     }
 
@@ -192,7 +195,12 @@ def start(ready, release, result):
         string release = tmp.path + DirSep + "release";
         PythonProgram p("
 import os
+import warnings
 from threading import Thread
+
+# the warning for the thread that the deletion waits for is checked in warnNonDaemonThreads(); the filter has no
+# message pattern, as CPython 3.15 leaks a warning filter's compiled pattern when a subinterpreter ends
+warnings.filterwarnings('ignore', category = RuntimeWarning)
 
 def make_fifos(*paths):
     for path in paths:
@@ -225,6 +233,198 @@ def start(ready, release):
         release_file.write(<78>);
         done.waitForZero();
         assertEq(0, done.getCount(), "the interpreter is destroyed after the thread has ended");
+    }
+
+    #! the deletion warns of the threads that are not daemon threads, naming each, before it waits for them
+    /** The threads wait for a threading.Event (a lock wait, which cannot be interrupted); the warning hook records
+        the warning and sets the event, so that the threads end and the deletion, which waits for them, completes.
+        Without the warning, the deletion would wait forever (bounded by checkEnd()).
+    */
+    warnNonDaemonThreads() {
+        TmpDir tmp("python-warn-non-daemon-");
+        string record = tmp.path + DirSep + "record";
+        PythonProgram p(sprintf("
+import threading
+import warnings
+
+release = threading.Event()
+started = threading.Barrier(3)
+
+def show(message, category, filename, lineno, file = None, line = None):
+    with open(%y, 'a') as f:
+        f.write('%%s: %%s\\n' %% (category.__name__, message))
+    release.set()
+
+warnings.showwarning = show
+
+def wait_for_release():
+    started.wait()
+    release.wait()
+
+class Worker(threading.Thread):
+    def run(self):
+        wait_for_release()
+
+def start():
+    def worker_target():
+        wait_for_release()
+    t1 = threading.Thread(target = worker_target, name = 'target-worker')
+    t1.start()
+    t2 = Worker(name = 'subclass-worker')
+    t2.start()
+    # an ended thread is not named
+    e = threading.Thread(target = lambda: None, name = 'ended-worker')
+    e.start()
+    e.join()
+    started.wait()
+    return [t1.ident, t2.ident]
+", record), "warn-non-daemon.py");
+        list<int> idents = p.callFunction("start");
+        assertEq(2, idents.size());
+        endInThread(p);
+        list<string> lines = ReadOnlyFile::readTextFile(record).split("\n");
+        lines = select lines, $1.val();
+        assertEq(1, lines.size(), "exactly one warning is issued");
+        string msg = lines[0];
+        assertRegex("^RuntimeWarning: the deletion of the Python program waits for 2 threads that are not daemon "
+            "threads to end", msg);
+        assertRegex(sprintf("'target-worker' \\(ident %d, target "
+            "warn-non-daemon\\.py\\.start\\.<locals>\\.worker_target\\)", idents[0]), msg);
+        assertRegex(sprintf("'subclass-worker' \\(ident %d, target warn-non-daemon\\.py\\.Worker\\.run\\)", idents[1]),
+            msg);
+        assertFalse(msg =~ /ended-worker/, "an ended thread is not named");
+        assertFalse(msg =~ /MainThread/, "the threading main thread is not named");
+    }
+
+    #! no warning is issued when the deletion waits for no thread
+    noWarningWithoutWaitedThreads() {
+        TmpDir tmp("python-no-warn-");
+        # threading is not imported; threading imported with no other thread; an ended thread; the idle worker of a
+        # thread pool, which the atexit callback of concurrent.futures stops before the interpreter waits for threads
+        list<string> sources = (
+            "x = 1\n",
+            "import threading\n",
+            "import threading\nt = threading.Thread(target = lambda: None)\nt.start()\nt.join()\n",
+            "from concurrent.futures import ThreadPoolExecutor\nexecutor = ThreadPoolExecutor(max_workers = 1)\n"
+                "assert executor.submit(lambda: 1).result() == 1\n",
+        );
+        foreach string source in (sources) {
+            string record = sprintf("%s%srecord-%d", tmp.path, DirSep, $#);
+            PythonProgram p(sprintf("
+import sys
+import warnings
+
+def show(message, category, filename, lineno, file = None, line = None):
+    with open(%y, 'a') as f:
+        f.write('%%s: %%s\\n' %% (category.__name__, message))
+
+def unraisable(info):
+    with open(%y, 'a') as f:
+        f.write('unraisable %%s: %%s\\n' %% (type(info.exc_value).__name__, info.exc_value))
+
+warnings.showwarning = show
+sys.unraisablehook = unraisable
+", record, record) + source, sprintf("no-warn-%d.py", $#));
+            endInThread(p);
+            assertFalse(is_file(record), sprintf("no warning for: %y", source));
+        }
+        if (Python::FreeThreading) {
+            # daemon threads are disabled in the interpreters of the module with free-threading (PEP 703)
+            return;
+        }
+        # a daemon thread that still runs is not waited for and not named; with Python 3.13 and earlier the
+        # interpreter is then left in memory and not finalized, with Python 3.14 the thread exits when it runs again
+        string ready = tmp.path + DirSep + "ready";
+        string release = tmp.path + DirSep + "release";
+        string record = tmp.path + DirSep + "record-daemon";
+        PythonProgram p(sprintf("
+import os
+import sys
+import threading
+import warnings
+
+def show(message, category, filename, lineno, file = None, line = None):
+    with open(%y, 'a') as f:
+        f.write('%%s: %%s\\n' %% (category.__name__, message))
+
+def unraisable(info):
+    with open(%y, 'a') as f:
+        f.write('unraisable %%s: %%s\\n' %% (type(info.exc_value).__name__, info.exc_value))
+
+warnings.showwarning = show
+sys.unraisablehook = unraisable
+
+def start(ready, release):
+    os.mkfifo(ready)
+    os.mkfifo(release)
+    ready_fd = os.open(ready, os.O_RDWR)
+    release_fd = os.open(release, os.O_RDWR)
+    def target():
+        os.write(ready_fd, b'x')
+        os.read(release_fd, 1)
+        os.close(ready_fd)
+        os.close(release_fd)
+    threading.Thread(target = target, name = 'daemon-worker', daemon = True).start()
+", record, record), "no-warn-daemon.py");
+        p.callFunction("start", ready, release);
+        {
+            ReadOnlyFile ready_file(ready);
+            assertEq(<78>, ready_file.readBinary(1));
+        }
+        endInThread(p);
+        assertFalse(is_file(record), "no warning for a daemon thread");
+        # releases the thread, which waits without the GIL in os.read()
+        File release_file();
+        release_file.open2(release, O_WRONLY);
+        release_file.write(<78>);
+    }
+
+    #! a failure to check the threads or to issue the warning is written as an unraisable exception, and the deletion
+    #! continues, waiting for the threads
+    warningFailureContinues() {
+        TmpDir tmp("python-warn-failure-");
+        hash<string, string> cases = {
+            # the warning filters turn the warning into an exception
+            "filter-error": "warnings.simplefilter('error', RuntimeWarning)\n",
+            # the threads cannot be enumerated
+            "enumerate-error": "def failing_enumerate():\n    raise ValueError('enumerate-failed')\n"
+                "threading.enumerate = failing_enumerate\n",
+        };
+        foreach hash<auto> i in (cases.pairIterator()) {
+            string record = tmp.path + DirSep + i.key;
+            PythonProgram p(sprintf("
+import sys
+import threading
+import warnings
+
+release = threading.Event()
+started = threading.Event()
+
+def unraisable(info):
+    with open(%y, 'a') as f:
+        f.write('%%s: %%s\\n' %% (type(info.exc_value).__name__, info.exc_value))
+    release.set()
+
+sys.unraisablehook = unraisable
+
+def worker():
+    started.set()
+    release.wait()
+
+t = threading.Thread(target = worker, name = 'blocked-worker')
+t.start()
+started.wait()
+", record) + i.value, i.key + ".py");
+            # the deletion completes once the unraisable hook releases the thread
+            endInThread(p);
+            string msg = ReadOnlyFile::readTextFile(record);
+            if (i.key == "filter-error") {
+                assertRegex("^RuntimeWarning: the deletion of the Python program waits for 1 thread that is not a "
+                    "daemon thread to end.*'blocked-worker'", msg, i.key);
+            } else {
+                assertEq("ValueError: enumerate-failed\n", msg, i.key);
+            }
+        }
     }
 
     #! destroys the object in another thread
