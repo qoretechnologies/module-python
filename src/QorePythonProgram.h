@@ -1143,6 +1143,22 @@ protected:
     DLLLOCAL static bool hasThreadsNotJoinedAtEnd(PyThreadState* finalizing);
 #endif
 
+    //! warns of the threads that Py_EndInterpreter() will wait for, if any
+    /** Py_EndInterpreter() waits for the threads of the threading module that are not daemon threads to end, as
+        Python does when the process exits; a thread that never ends (ex: one blocked waiting for work) makes the
+        deletion of the program wait forever.  Before the interpreter is finalized, each alive non-daemon thread
+        other than the threading main thread and the finalizing thread is named (its name, identifier and the
+        qualified name of its target) in a RuntimeWarning, which Python writes to sys.stderr unless its warning
+        filters say otherwise.
+
+        Nothing is checked if the threading module was not imported in the interpreter.  A failure to check the
+        threads or to issue the warning is written as an unraisable exception (sys.unraisablehook), and the deletion
+        continues.
+
+        Must be called with the GIL held, in the interpreter, before it is finalized.
+    */
+    DLLLOCAL static void warnThreadsWaitedForAtEnd();
+
     //! the GIL must be held when this function is called
     DLLLOCAL int createInterpreter(QorePythonGilHelper& qpgh, ExceptionSink* xsink);
 

@@ -742,6 +742,219 @@ bool QorePythonProgram::hasThreadsNotJoinedAtEnd(PyThreadState* finalizing) {
 }
 #endif
 
+// returns the string value of an attribute of a Python object, or an empty string if it has no such attribute or
+// its value is None; returns -1 with a Python exception if the attribute cannot be read or converted
+static int qore_python_get_str_attr(PyObject* obj, const char* attr, std::string& str) {
+    str.clear();
+    QorePythonReferenceHolder val(PyObject_GetAttrString(obj, attr));
+    if (!val) {
+        if (!PyErr_ExceptionMatches(PyExc_AttributeError)) {
+            return -1;
+        }
+        PyErr_Clear();
+        return 0;
+    }
+    if (*val == Py_None) {
+        return 0;
+    }
+    QorePythonReferenceHolder text(PyObject_Str(*val));
+    const char* utf8 = text ? PyUnicode_AsUTF8(*text) : nullptr;
+    if (!utf8) {
+        return -1;
+    }
+    str = utf8;
+    return 0;
+}
+
+// returns the module-qualified name of the code that a threading.Thread runs: its target, or the run() method of its
+// class if it has no target and its class is not threading.Thread; returns -1 with a Python exception on error
+static int qore_python_get_thread_code(PyObject* thread, PyObject* thread_cls, std::string& code) {
+    code.clear();
+    QorePythonReferenceHolder target(PyObject_GetAttrString(thread, "_target"));
+    if (!target) {
+        if (!PyErr_ExceptionMatches(PyExc_AttributeError)) {
+            return -1;
+        }
+        PyErr_Clear();
+    }
+    PyObject* named = (target && *target != Py_None) ? *target : nullptr;
+    const char* suffix = "";
+    if (!named) {
+        named = reinterpret_cast<PyObject*>(Py_TYPE(thread));
+        if (named == thread_cls) {
+            return 0;
+        }
+        suffix = ".run";
+    }
+    std::string module;
+    if (qore_python_get_str_attr(named, "__module__", module)
+            || qore_python_get_str_attr(named, "__qualname__", code)) {
+        return -1;
+    }
+    if (code.empty()) {
+        QorePythonReferenceHolder repr(PyObject_Repr(named));
+        const char* utf8 = repr ? PyUnicode_AsUTF8(*repr) : nullptr;
+        if (!utf8) {
+            return -1;
+        }
+        code = utf8;
+        return 0;
+    }
+    if (!module.empty()) {
+        code.insert(0, module + ".");
+    }
+    code += suffix;
+    return 0;
+}
+
+// writes the current Python exception as an unraisable exception of the thread check at interpreter end
+static void qore_python_write_thread_check_error() {
+    assert(PyErr_Occurred());
+    // the context object is created with the exception saved, so that a failure to create it does not replace it
+    PyObject* type, * value, * traceback;
+    PyErr_Fetch(&type, &value, &traceback);
+    QorePythonReferenceHolder ctx(PyUnicode_FromString("the check of the threads that the deletion of a Python "
+        "program waits for"));
+    if (!ctx) {
+        PyErr_Clear();
+    }
+    PyErr_Restore(type, value, traceback);
+    PyErr_WriteUnraisable(*ctx);
+}
+
+void QorePythonProgram::warnThreadsWaitedForAtEnd() {
+    // PyErr_WriteUnraisable() and PyErr_WarnEx() require no pending exception on entry; none is expected here
+    if (PyErr_Occurred()) {
+        qore_python_write_thread_check_error();
+    }
+    try {
+        QorePythonReferenceHolder threading_name(PyUnicode_FromString("threading"));
+        QorePythonReferenceHolder threading(threading_name ? PyImport_GetModule(*threading_name) : nullptr);
+        if (!threading) {
+            // threading was not imported: no thread is waited for
+            if (PyErr_Occurred()) {
+                qore_python_write_thread_check_error();
+            }
+            return;
+        }
+        QorePythonReferenceHolder thread_cls(PyObject_GetAttrString(*threading, "Thread"));
+        QorePythonReferenceHolder main_thread(thread_cls ? PyObject_CallMethod(*threading, "main_thread", nullptr)
+            : nullptr);
+        QorePythonReferenceHolder threads(main_thread ? PyObject_CallMethod(*threading, "enumerate", nullptr)
+            : nullptr);
+        QorePythonReferenceHolder thread_list(threads ? PySequence_List(*threads) : nullptr);
+        if (!thread_list) {
+            qore_python_write_thread_check_error();
+            return;
+        }
+        // the workers of concurrent.futures thread pools are stopped and joined by the atexit callback that the
+        // module registers with threading, which threading._shutdown() calls before it waits for the threads
+        QorePythonReferenceHolder executor_name(PyUnicode_FromString("concurrent.futures.thread"));
+        QorePythonReferenceHolder executor(executor_name ? PyImport_GetModule(*executor_name) : nullptr);
+        if (!executor_name || (!executor && PyErr_Occurred())) {
+            qore_python_write_thread_check_error();
+            return;
+        }
+        QorePythonReferenceHolder executor_threads;
+        if (executor) {
+            executor_threads = PyObject_GetAttrString(*executor, "_threads_queues");
+            if (!executor_threads) {
+                if (!PyErr_ExceptionMatches(PyExc_AttributeError)) {
+                    qore_python_write_thread_check_error();
+                    return;
+                }
+                PyErr_Clear();
+            }
+        }
+        unsigned long current = PyThread_get_thread_ident();
+        std::string desc;
+        size_t count = 0;
+        // the list is owned here, so the Python code run by the calls below cannot change it
+        for (Py_ssize_t i = 0, size = PyList_GET_SIZE(*thread_list); i < size; ++i) {
+            PyObject* thread = PyList_GET_ITEM(*thread_list, i);
+            if (thread == *main_thread) {
+                continue;
+            }
+            QorePythonReferenceHolder ident(PyObject_GetAttrString(thread, "ident"));
+            if (!ident) {
+                qore_python_write_thread_check_error();
+                return;
+            }
+            unsigned long id = 0;
+            bool has_id = PyLong_Check(*ident);
+            if (has_id) {
+                id = PyLong_AsUnsignedLong(*ident);
+                if (id == static_cast<unsigned long>(-1) && PyErr_Occurred()) {
+                    qore_python_write_thread_check_error();
+                    return;
+                }
+                if (id == current) {
+                    continue;
+                }
+            }
+            QorePythonReferenceHolder daemon(PyObject_GetAttrString(thread, "daemon"));
+            int is_daemon = daemon ? PyObject_IsTrue(*daemon) : -1;
+            QorePythonReferenceHolder alive(is_daemon == 0 ? PyObject_CallMethod(thread, "is_alive", nullptr)
+                : nullptr);
+            if (is_daemon < 0 || (!is_daemon && !alive)) {
+                qore_python_write_thread_check_error();
+                return;
+            }
+            if (is_daemon) {
+                continue;
+            }
+            int is_alive = PyObject_IsTrue(*alive);
+            if (is_alive < 0) {
+                qore_python_write_thread_check_error();
+                return;
+            }
+            if (!is_alive) {
+                continue;
+            }
+            if (executor_threads) {
+                int is_worker = PySequence_Contains(*executor_threads, thread);
+                if (is_worker < 0) {
+                    qore_python_write_thread_check_error();
+                    return;
+                }
+                if (is_worker) {
+                    continue;
+                }
+            }
+            std::string name, code;
+            if (qore_python_get_str_attr(thread, "name", name)
+                    || qore_python_get_thread_code(thread, *thread_cls, code)) {
+                qore_python_write_thread_check_error();
+                return;
+            }
+            desc += count ? ", " : "";
+            desc += "'" + name + "' (ident " + (has_id ? std::to_string(id) : std::string("none"));
+            if (!code.empty()) {
+                desc += ", target " + code;
+            }
+            desc += ")";
+            ++count;
+        }
+        if (!count) {
+            return;
+        }
+        std::string msg = "the deletion of the Python program waits for " + std::to_string(count)
+            + (count == 1 ? " thread that is not a daemon thread" : " threads that are not daemon threads")
+            + " to end, as Python does when the process exits: " + desc
+            + "; end such threads or make them daemon threads before the program is deleted";
+        if (PyErr_WarnEx(PyExc_RuntimeWarning, msg.c_str(), 1) < 0) {
+            // ex: the warning filters turn the warning into an exception, which cannot be raised here
+            qore_python_write_thread_check_error();
+        }
+    } catch (const std::bad_alloc&) {
+        if (PyErr_Occurred()) {
+            PyErr_Clear();
+        }
+        PyErr_NoMemory();
+        qore_python_write_thread_check_error();
+    }
+}
+
 #if PY_VERSION_HEX < 0x030D0000
 void QorePythonProgram::forgetEndedThreadingMainThread() {
     QorePythonReferenceHolder threading_name(PyUnicode_FromString("threading"));
@@ -1301,6 +1514,14 @@ void QorePythonProgram::deleteIntern(ExceptionSink* xsink) {
                         cancelled = pgm_threads_cancelled;
                     }
                     leave = cancelled && hasOtherThreadStates(sub_tstate);
+                }
+                if (!leave) {
+                    warnThreadsWaitedForAtEnd();
+#if !defined(Py_GIL_DISABLED) && PY_VERSION_HEX < 0x030E0000
+                    // the warning runs Python code (ex: warnings.showwarning), which can start threads that would
+                    // make Py_EndInterpreter() abort the process
+                    leave = hasThreadsNotJoinedAtEnd(sub_tstate);
+#endif
                 }
                 if (leave) {
                     printd(5, "QorePythonProgram::deleteIntern() this: %p interpreter %p left: threads that are not "

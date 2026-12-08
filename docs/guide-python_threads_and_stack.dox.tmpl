@@ -74,6 +74,31 @@ p.callFunction("join", t);
     With a free-threaded %Python build (PEP 703), daemon threads are disabled in the interpreters of the module:
     starting one raises a %Python \c RuntimeError.
 
+    @subsection python_threads_non_daemon Threads That Are Not Daemon Threads
+
+    Deleting a %Python program (ex: a @ref Python::PythonProgram "PythonProgram" object, or a @ref Qore::Program
+    "Program" using %Python) waits for the threads that its %Python code started with the \c threading module and that
+    are not daemon threads, as %Python waits for them when the process exits.  A thread that never ends (ex: a thread
+    blocked in \c queue.Queue.get() or \c threading.Event.wait() waiting for work that will not come) makes the
+    deletion wait forever.  %Python code must therefore end its threads that are not daemon threads, or make them
+    daemon threads (\c daemon=True), before its %Python program is deleted: the same rule as for a %Python process
+    that has to exit.  For example, a %Qorus service whose %Python code starts threads stops them, or starts them as
+    daemon threads, in its \c stop() method (or in the \c stop() method of the object that receives its events).
+
+    Before the interpreter is finalized, the deletion issues a %Python \c RuntimeWarning naming each thread that it
+    waits for (the thread's name, identifier and the qualified name of its target), which %Python writes to
+    \c sys.stderr unless its warning filters say otherwise (ex: \c -W or \c PYTHONWARNINGS); for example:
+    @verbatim
+RuntimeWarning: the deletion of the Python program waits for 1 thread that is not a daemon thread to end, as Python does when the process exits: 'worker' (ident 139872384861888, target receiver.Receiver.run); end such threads or make them daemon threads before the program is deleted
+    @endverbatim
+    (%Python prefixes it with a location that depends on its version.)  A thread of a \c threading.Thread subclass
+    without a target is named by its class's \c run() method.  No warning is issued if the %Python code never
+    imported \c threading or if all of its other threads have ended or are daemon threads; the workers of
+    \c concurrent.futures thread pools are not named either, since the module stops them itself before the threads
+    are waited for (a worker still runs its current task to the end).  If the threads cannot be checked or the warning
+    cannot be issued (ex: the warning filters turn it into an exception), the error is written as an unraisable
+    exception (\c sys.unraisablehook) and the deletion continues.
+
     @subsection python_threads_shared_gil The Shared GIL with Python 3.11 and 3.12
 
     With %Python 3.11 and 3.12, the interpreters of the module share one GIL, but %Python asks only the interpreter
@@ -92,7 +117,8 @@ p.callFunction("join", t);
     (it is a \c BaseException, so \c except \c Exception does not catch it), and the call from %Qore raises
     \c PROGRAM-INTERRUPTED.  Deleting a @ref Python::PythonProgram "PythonProgram" while other threads run its
     %Python code interrupts the code in the same way, and the calls raise \c PYTHON-INTERPRETER-DELETED; the deletion
-    waits until the threads have left the interpreter.
+    waits until the threads have left the interpreter, and for the threads that %Python code started that are
+    not daemon threads to end (see @ref python_threads_non_daemon).
 
     @note %Python code that is blocked in a call (ex: \c time.sleep() or a blocking read) is interrupted when the call
     returns; the interrupt and the deletion wait for it.
