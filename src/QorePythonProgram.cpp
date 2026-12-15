@@ -956,26 +956,35 @@ void QorePythonProgram::warnThreadsWaitedForAtEnd() {
 }
 
 #if PY_VERSION_HEX < 0x030D0000
-void QorePythonProgram::forgetEndedThreadingMainThread() {
+bool QorePythonProgram::prepareThreadingShutdown() {
     QorePythonReferenceHolder threading_name(PyUnicode_FromString("threading"));
     QorePythonReferenceHolder threading(threading_name ? PyImport_GetModule(*threading_name) : nullptr);
-    QorePythonReferenceHolder main_thread(threading ? PyObject_GetAttrString(*threading, "_main_thread") : nullptr);
+    if (!threading) {
+        return !PyErr_Occurred();
+    }
+    QorePythonReferenceHolder main_thread(PyObject_GetAttrString(*threading, "_main_thread"));
     QorePythonReferenceHolder lock(main_thread ? PyObject_GetAttrString(*main_thread, "_tstate_lock") : nullptr);
-    QorePythonReferenceHolder ident(lock && *lock != Py_None ? PyObject_GetAttrString(*main_thread, "ident")
-        : nullptr);
-    if (ident && PyLong_Check(*ident) && PyLong_AsUnsignedLong(*ident) == PyThread_get_thread_ident()) {
-        // the lock is released when the state of the thread is deleted
+    if (!lock) {
+        return false;
+    }
+    if (*lock != Py_None) {
         QorePythonReferenceHolder locked(PyObject_CallMethod(*lock, "locked", nullptr));
-        if (locked && *locked == Py_False) {
-            QorePythonReferenceHolder rv(PyObject_CallMethod(*main_thread, "_stop", nullptr));
-            if (rv) {
-                PyObject_SetAttrString(*main_thread, "_ident", Py_None);
-            }
+        if (!locked || *locked != Py_False) {
+            return locked && *locked == Py_True;
         }
     }
-    if (PyErr_Occurred()) {
-        PyErr_Clear();
-    }
+
+    // Deleting the importer's thread state released its sentinel.  A call to is_alive() can also have cleared it
+    // and set _is_stopped, which makes Python 3.11 skip the callbacks and joins altogether.  Give _shutdown() its
+    // own locked sentinel to release, without taking the old lock away from any joiners.  Older patch levels only
+    // release it if the finalizer has the main thread's identifier, newer ones always do.
+    QorePythonReferenceHolder sentinel(PyObject_CallMethod(*threading, "_allocate_lock", nullptr));
+    QorePythonReferenceHolder acquired(sentinel ? PyObject_CallMethod(*sentinel, "acquire", "i", 0) : nullptr);
+    QorePythonReferenceHolder ident(acquired ? PyLong_FromUnsignedLong(PyThread_get_thread_ident()) : nullptr);
+    return ident && *acquired == Py_True
+        && !PyObject_SetAttrString(*main_thread, "_ident", *ident)
+        && !PyObject_SetAttrString(*main_thread, "_tstate_lock", *sentinel)
+        && !PyObject_SetAttrString(*main_thread, "_is_stopped", Py_False);
 }
 #endif
 
@@ -1486,9 +1495,6 @@ void QorePythonProgram::deleteIntern(ExceptionSink* xsink) {
                     PyThreadState_Clear(state);
                     PyThreadState_Delete(state);
                 }
-#if PY_VERSION_HEX < 0x030D0000
-                forgetEndedThreadingMainThread();
-#endif
                 // in a child of fork(), the threads of the parent that have states in an interpreter created before
                 // the fork do not exist, and the threading module, which does not know it (Python is not told of a
                 // fork() that it does not make), waits for them forever when the interpreter ends: it is left in
@@ -1526,6 +1532,13 @@ void QorePythonProgram::deleteIntern(ExceptionSink* xsink) {
                 if (leave) {
                     printd(5, "QorePythonProgram::deleteIntern() this: %p interpreter %p left: threads that are not "
                         "waited for have states in it\n", this, interpreter);
+#if PY_VERSION_HEX < 0x030D0000
+                } else if (!prepareThreadingShutdown()) {
+                    // Without a working threading._shutdown(), Py_EndInterpreter() can abort with live workers.
+                    PyErr_Clear();
+                    printd(5, "QorePythonProgram::deleteIntern() interpreter %p left: cannot prepare threading "
+                        "shutdown\n", interpreter);
+#endif
                 } else {
                     Py_EndInterpreter(sub_tstate);
                 }
