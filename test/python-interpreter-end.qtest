@@ -31,6 +31,9 @@ class PythonInterpreterEndTest inherits QUnit::Test {
         addTestCase("a warning names the non-daemon threads that the deletion waits for", \warnNonDaemonThreads());
         addTestCase("no warning when no thread is waited for", \noWarningWithoutWaitedThreads());
         addTestCase("a failure to warn is reported and the deletion continues", \warningFailureContinues());
+        addTestCase("a warnings filter that ignores the warning silences it", \warningIgnoredByFilter());
+        addTestCase("a busy thread pool worker is not named", \busyPoolWorkerNotNamed());
+        addTestCase("the manager thread of a process pool is not named", \processPoolManagerNotNamed());
         set_return_value(main());
     }
 
@@ -294,6 +297,128 @@ def start():
             msg);
         assertFalse(msg =~ /ended-worker/, "an ended thread is not named");
         assertFalse(msg =~ /MainThread/, "the threading main thread is not named");
+    }
+
+    #! the Python source that records the warnings and the unraisable exceptions of the deletion in the file \a record
+    /** It also wraps threading._shutdown(), which Py_EndInterpreter() calls after the check of the threads and before
+        it waits for them, to set the event \c release that the threads of the test wait for: a thread that the test
+        wants the deletion to wait for ends there, so the deletion completes whether or not a warning is issued, and the
+        record shows whether it was issued.  (The warning hook also sets the event, so that a warning that should not be
+        issued does not hang the test.)
+    */
+    private string recordingSource(string record) {
+        return sprintf("
+import sys
+import threading
+import warnings
+
+release = threading.Event()
+
+def show(message, category, filename, lineno, file = None, line = None):
+    with open(%y, 'a') as f:
+        f.write('%%s: %%s\\n' %% (category.__name__, message))
+    release.set()
+
+def unraisable(info):
+    with open(%y, 'a') as f:
+        f.write('unraisable %%s: %%s\\n' %% (type(info.exc_value).__name__, info.exc_value))
+    release.set()
+
+warnings.showwarning = show
+sys.unraisablehook = unraisable
+
+_shutdown = threading._shutdown
+
+def shutdown_and_release():
+    release.set()
+    _shutdown()
+
+threading._shutdown = shutdown_and_release
+", record, record);
+    }
+
+    #! a warnings filter that ignores the RuntimeWarning silences the warning of the deletion
+    warningIgnoredByFilter() {
+        TmpDir tmp("python-warn-ignored-");
+        string record = tmp.path + DirSep + "record";
+        # the filter has no message pattern, as CPython 3.15 leaks a warning filter's compiled pattern when a
+        # subinterpreter ends
+        PythonProgram p(recordingSource(record) + "
+warnings.filterwarnings('ignore', category = RuntimeWarning)
+
+def start():
+    t = threading.Thread(target = release.wait, name = 'ignored-worker')
+    t.start()
+    return t.ident
+", "warn-ignored.py");
+        assertEq(Type::Int, p.callFunction("start").type(), "the thread is started");
+        endInThread(p);
+        assertFalse(is_file(record), "the ignored warning is not shown and nothing is reported");
+    }
+
+    #! a worker of a thread pool that is busy with a task is not named, as the callback of the pool stops it and
+    #! joins it before the deletion waits for the threads (an idle worker is checked in noWarningWithoutWaitedThreads())
+    busyPoolWorkerNotNamed() {
+        TmpDir tmp("python-warn-busy-pool-");
+        string record = tmp.path + DirSep + "record";
+        PythonProgram p(recordingSource(record) + "
+from concurrent.futures import ThreadPoolExecutor
+
+executor = ThreadPoolExecutor(max_workers = 1)
+
+def start():
+    busy = threading.Event()
+    def task():
+        busy.set()
+        # the task ends when the deletion has been checked and releases it
+        release.wait()
+        return 1
+    future = executor.submit(task)
+    busy.wait()
+    return not future.done()
+", "warn-busy-pool.py");
+        assertTrue(p.callFunction("start"), "the worker is busy with the task");
+        endInThread(p);
+        assertFalse(is_file(record), "a busy pool worker is not named and nothing is reported");
+    }
+
+    #! the manager thread of a ProcessPoolExecutor is not named, as the callback of concurrent.futures.process stops
+    #! it and joins it before the deletion waits for the threads
+    processPoolManagerNotNamed() {
+        TmpDir tmp("python-warn-process-pool-");
+        string record = tmp.path + DirSep + "record";
+        PythonProgram p(recordingSource(record) + "
+import multiprocessing
+from concurrent.futures import ProcessPoolExecutor
+
+executor = None
+
+def start():
+    global executor
+    try:
+        # the worker process is started with spawn, as a forked child cannot use Python
+        executor = ProcessPoolExecutor(max_workers = 1, mp_context = multiprocessing.get_context('spawn'))
+        assert executor.submit(abs, -3).result(timeout = 60) == 3
+    except Exception as e:
+        return '%s: %s' % (type(e).__name__, e)
+    # the manager thread runs and is not a daemon thread
+    return [t.name for t in threading.enumerate() if not t.daemon and t is not threading.main_thread()]
+", "warn-process-pool.py");
+        auto info = p.callFunction("start");
+        if (info.typeCode() == NT_STRING) {
+            # a process pool cannot be used in this interpreter: nothing to check
+            release_wait_and_skip(p, info);
+            return;
+        }
+        assertEq(1, info.size(), "the manager thread of the process pool is waited for");
+        endInThread(p);
+        assertFalse(is_file(record), "the manager thread of a process pool is not named and nothing is reported");
+    }
+
+    #! ends the interpreter and skips the test case
+    private release_wait_and_skip(PythonProgram p, string reason) {
+        endInThread(p);
+        testSkip("a process pool cannot be started in the interpreter: " + reason);
     }
 
     #! no warning is issued when the deletion waits for no thread
