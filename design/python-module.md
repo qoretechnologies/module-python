@@ -159,7 +159,9 @@ limit and resets the counter if the depth is lower, so the module's former reduc
 itself (`c_stack_soft_limit`). On musl Linux, CPython estimates the stack size, which can exceed a Qore worker's
 fixed stack. When the Python headers and library provide `PyUnstable_ThreadState_SetStackProtection`, the module
 sets the attached state's limits from the worker's pthread stack bounds. The main thread keeps CPython's limits
-because its stack can grow beyond the mapping musl reports. Builds without this API still rely on the estimate.
+because its stack can grow beyond the mapping musl reports. If the API is missing, the stack lookup fails or
+CPython rejects the bounds, the acquired context remains usable with CPython's existing limits. The module
+caches only successful stack lookups and retries a failed lookup on the next entry.
 The 3.11 - 3.13 parser has its own nesting limit (`MAXSTACK`), which the module cannot
 bound: parsing deeply nested code can overflow stacks below 512 KB.  Test: `smallStackRecursionTest()`.
 
