@@ -55,6 +55,7 @@ if [ -n "${PYTHON_SRC_VERSION}" ]; then
     fi
 fi
 make -j${MAKE_JOBS}
+make check-python-first-use
 make install
 ln -s python*.qmod qoreloader.so
 # issue #4398: test the qoreloader.so module

@@ -262,3 +262,16 @@ if (DOXYGEN_FOUND)
         file(APPEND "${CMAKE_BINARY_DIR}/Doxyfile" "\nWARN_AS_ERROR = FAIL_ON_WARNINGS\n")
     endif()
 endif()
+
+# The JNI import entry point can be called concurrently before either thread has Python state.
+if (UNIX)
+    find_package(Threads REQUIRED)
+    add_executable(python-first-use EXCLUDE_FROM_ALL test/concurrent-first-use.cpp)
+    target_link_libraries(python-first-use PRIVATE ${Python3_LIBRARIES} ${QORE_LIBRARY} Threads::Threads ${CMAKE_DL_LIBS})
+    enable_testing()
+    add_test(NAME python-first-use COMMAND python-first-use $<TARGET_FILE:python>)
+    set_tests_properties(python-first-use PROPERTIES TIMEOUT 60 ENVIRONMENT "QORE_MODULE_DIR=$<TARGET_FILE_DIR:python>")
+    add_custom_target(check-python-first-use
+        COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure -R "^python-first-use$"
+        DEPENDS python python-first-use VERBATIM)
+endif()
