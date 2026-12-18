@@ -11,6 +11,8 @@
 %requires python
 %requires QUnit
 
+%include "python-sandbox.q"
+
 %exec-class PythonNoProgramDataCmdTest
 
 class PythonNoProgramDataCmdTest inherits QUnit::Test {
@@ -55,8 +57,7 @@ class PythonNoProgramDataCmdTest inherits QUnit::Test {
     }
 
     testSandboxed() {
-        SandboxManager sm();
-        sm.setUncontrolledApiPolicy(True);
+        SandboxManager sm = python_test_sandbox();
         Program p = noData();
         p.setSandboxManager(sm);
         p.parse("%module-cmd(python) import math\n" + Source, "no-program-data-sandboxed-cmd");
