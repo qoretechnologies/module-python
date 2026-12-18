@@ -22,6 +22,8 @@
 %define NoReflection
 %endtry
 
+%include "python-sandbox.q"
+
 %exec-class PythonSandboxInheritedTest
 
 class PythonSandboxInheritedTest inherits QUnit::Test {
@@ -170,8 +172,7 @@ class PythonSandboxInheritedTest inherits QUnit::Test {
 
     # returns a sandbox that trusts the code that it governs to use uncontrolled APIs (Python)
     private SandboxManager trusting() {
-        SandboxManager sm();
-        sm.setUncontrolledApiPolicy(True);
+        SandboxManager sm = python_test_sandbox();
         return sm;
     }
 

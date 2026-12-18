@@ -15,6 +15,8 @@
 %requires QUnit
 %requires Util
 
+%include "python-sandbox.q"
+
 %exec-class PythonCallableInterpreterTest
 
 class PythonCallableInterpreterTest inherits QUnit::Test {
@@ -90,8 +92,7 @@ class PythonCallableInterpreterTest inherits QUnit::Test {
 
     # returns a sandboxed Program that may use Python, an uncontrolled API
     private Program sandboxed(string label) {
-        SandboxManager sm();
-        sm.setUncontrolledApiPolicy(True);
+        SandboxManager sm = python_test_sandbox();
         Program pgm(PO_NEW_STYLE);
         pgm.setSandboxManager(sm);
         pgm.parse(SandboxSource, label);

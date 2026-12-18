@@ -26,12 +26,14 @@
 %define NO_PROCESS
 %endtry
 
+%include "python-sandbox.q"
+
 %exec-class PythonTest
 
-#! reads a file; used to check the sandbox that governs Python threads
+#! reports the isolation domain to check the sandbox that governs Python threads
 class PythonSandboxTestReader {
-    static string readFile(string path) {
-        return ReadOnlyFile::readTextFile(path);
+    static *string domain() {
+        return SandboxManager::getCallerIsolationDomain();
     }
 }
 
@@ -737,8 +739,7 @@ int sub get_count() { return count; }
 
         # a trusting sandbox does not restrict the module commands of its code
         {
-            SandboxManager sm();
-            sm.setUncontrolledApiPolicy(True);
+            SandboxManager sm = python_test_sandbox();
             Program pgm(PO_NEW_STYLE);
             pgm.setSandboxManager(sm);
             pgm.parse("%module-cmd(python) parse sandboxed.py " + py_code + "\n", "trusting");
@@ -838,15 +839,11 @@ int sub get_count() { return count; }
             assertEq(DirSep, pgm.callFunction("sep"), "PO_NO_EMBEDDED_LOGIC: the import directive is allowed");
             if (issuer_model) {
                 Program issuer(PO_NO_EMBEDDED_LOGIC | PO_NEW_STYLE);
-                issuer.parse("sub issue(Program target, string cmd) { target.issueModuleCmd('python', cmd); }",
-                    "restricted-issuer");
-                Program target(PO_NO_EMBEDDED_LOGIC | PO_NEW_STYLE);
-                assertThrows("PYTHON-PARSE-COMMAND-ERROR", refused, \issuer.callFunction(),
-                    ("issue", target, "parse restricted.py " + py_code), "PO_NO_EMBEDDED_LOGIC: issuer: parse");
-                assertFalse(is_file(marker), "PO_NO_EMBEDDED_LOGIC: issuer: parse: the Python code did not run");
-                issuer.callFunction("issue", target, "import os");
-                target.parse("string sub sep() { return os::sep; }", "restricted");
-                assertEq(DirSep, target.callFunction("sep"), "PO_NO_EMBEDDED_LOGIC: issuer: import is allowed");
+                # Program instance methods require embedded logic (qore#9125).
+                assertThrows("PARSE-EXCEPTION", "EMBEDDED_LOGIC", \issuer.parse(),
+                    ("sub issue(Program target, string cmd) { target.issueModuleCmd('python', cmd); }",
+                        "restricted-issuer"));
+                assertFalse(is_file(marker), "the issuer could not run Python code");
             }
         }
 
@@ -863,25 +860,25 @@ int sub get_count() { return count; }
             }
         }
 
-        # Python code is not subject to the other restrictions (ex: PO_NO_FILESYSTEM): the same command runs it,
-        # whether the host issues it or the code with the restriction does
+        # Python does not enforce the filesystem policy. A restricted issuer cannot use its
+        # uncontrolled API, even when only the filesystem domain is denied (qore#7832).
         {
             Program pgm(PO_NO_FILESYSTEM | PO_NEW_STYLE);
             pgm.issueModuleCmd("python", "parse restricted.py " + py_code);
             assertTrue(is_file(marker), "an unrestricted module command runs the Python code");
             unlink(marker);
             Program issuer(PO_NO_FILESYSTEM | PO_NEW_STYLE);
-            issuer.parse("%module-cmd(python) parse restricted.py " + py_code + "\n", "restricted");
-            assertTrue(is_file(marker), "PO_NO_FILESYSTEM: the issuer's directive runs the Python code");
-            unlink(marker);
+            assertThrows("PYTHON-PARSE-COMMAND-ERROR", refused, \issuer.parse(),
+                ("%module-cmd(python) parse restricted.py " + py_code + "\n", "restricted"));
+            assertFalse(is_file(marker), "PO_NO_FILESYSTEM: directive refused");
             if (issuer_model) {
                 issuer = new Program(PO_NO_FILESYSTEM | PO_NEW_STYLE);
                 issuer.parse("sub issue(Program target, string cmd) { target.issueModuleCmd('python', cmd); }",
                     "restricted-issuer");
                 Program target(PO_NO_FILESYSTEM | PO_NEW_STYLE);
-                issuer.callFunction("issue", target, "parse restricted.py " + py_code);
-                assertTrue(is_file(marker), "PO_NO_FILESYSTEM: the issuer's runtime command runs the Python code");
-                unlink(marker);
+                assertThrows("PYTHON-PARSE-COMMAND-ERROR", refused, \issuer.callFunction(),
+                    ("issue", target, "parse restricted.py " + py_code));
+                assertFalse(is_file(marker), "PO_NO_FILESYSTEM: runtime command refused");
             }
         }
 
@@ -954,30 +951,14 @@ auto sub get_bound() { return Python::restricted_caps::bound; }
         }
     }
 
-    # the code of the interpreter of a sandboxed Program is governed by its sandbox also on the threads that Python
-    # creates, where no Qore code calls it: a closure of an unrestricted Program called there is governed by it as when
-    # it is called on a Qore thread.  Previously such a thread ran with no sandbox, and the closure read a file that the
-    # sandbox forbade.  The sandbox is attached after the interpreter of the Program was created (the Program inherits
-    # the python module of this Program when it is constructed), so it is resolved when the call is made.
+    # The isolation domain identifies the governing sandbox without requiring a filesystem policy
+    # that would refuse the Python calls themselves. Check both imported methods and host closures.
     sandboxPythonThreadTest() {
         if (Python::FreeThreading) {
             testSkip("Python threads in sub-interpreters not supported with free-threading (PEP 703)");
         }
-        TmpDir tmp("python-sandbox-thread-");
-        string dir = tmp.path;
-        string secret = dir + DirSep + "secret.txt";
-        {
-            File f();
-            f.open2(secret, O_CREAT | O_WRONLY | O_TRUNC, 0600);
-            f.write("secret");
-        }
-
-        SandboxManager sm();
-        sm.setFilesystemDefaultPolicy(True);
-        sm.addFilesystemDeniedPath(dir);
-        # the sandboxed Program runs Python code, an uncontrolled API; this test is about the filesystem policy that
-        # governs the Python threads, so the sandbox must allow the Python code to run at all
-        sm.setUncontrolledApiPolicy(True);
+        SandboxManager sm = python_test_sandbox();
+        sm.setIsolationDomain("python-thread");
         Program pgm(PO_NO_CHILD_PO_RESTRICTIONS);
         pgm.setSandboxManager(sm);
         # a class of this unrestricted Program, which is governed by the sandbox of the code that calls it
@@ -988,34 +969,18 @@ auto sub get_bound() { return Python::restricted_caps::bound; }
         pgm.issueModuleCmd("python", "import-ns SandboxTest st");
         pgm.issueModuleCmd("python", "parse sandbox_thread.py from threading import Thread
 
-def read(path):
-    try:
-        return st.Reader.readFile(path)
-    except Exception as e:
-        return 'error: ' + repr(e)
+def py_read_here():
+    return st.Reader.domain()
 
-def py_read_here(path):
-    return read(path)
+def py_read_in_thread():
+    return py_call_in_thread(py_read_here)
 
-def py_read_in_thread(path):
+def py_call_here(reader):
+    return reader()
+
+def py_call_in_thread(reader):
     out = []
-    thread = Thread(target = lambda: out.append(read(path)))
-    thread.start()
-    thread.join()
-    return out[0]
-
-def call(reader, path):
-    try:
-        return reader(path)
-    except Exception as e:
-        return 'error: ' + repr(e)
-
-def py_call_here(reader, path):
-    return call(reader, path)
-
-def py_call_in_thread(reader, path):
-    out = []
-    thread = Thread(target = lambda: out.append(call(reader, path)))
+    thread = Thread(target = lambda: out.append(reader()))
     thread.start()
     thread.join()
     return out[0]
@@ -1023,21 +988,12 @@ def py_call_in_thread(reader, path):
         map pgm.issueModuleCmd("python", "export-func " + $1), ("py_read_here", "py_read_in_thread", "py_call_here",
             "py_call_in_thread");
 
-        # the file can be read outside the sandbox
-        assertEq("secret", PythonSandboxTestReader::readFile(secret));
-        # on the calling Qore thread, the sandboxed code that calls the function governs it
-        *string here = pgm.callFunction("py_read_here", secret);
-        assertRegex("FILESYSTEM-ACCESS-DENIED", here, "the read on the Qore thread is denied");
-        # on a thread that Python created in the sandboxed program's interpreter
-        *string in_thread = pgm.callFunction("py_read_in_thread", secret);
-        assertRegex("FILESYSTEM-ACCESS-DENIED", in_thread, "the read on the Python thread is denied");
-
-        # a closure of this unrestricted Program given to the sandboxed code, which runs in this Program
-        code reader = string sub (string path) { return ReadOnlyFile::readTextFile(path); };
-        assertRegex("FILESYSTEM-ACCESS-DENIED", pgm.callFunction("py_call_here", reader, secret),
-            "the closure called on the Qore thread is denied");
-        assertRegex("FILESYSTEM-ACCESS-DENIED", pgm.callFunction("py_call_in_thread", reader, secret),
-            "the closure called on the Python thread is denied");
+        assertNothing(PythonSandboxTestReader::domain());
+        assertEq("python-thread", pgm.callFunction("py_read_here"));
+        assertEq("python-thread", pgm.callFunction("py_read_in_thread"));
+        code reader = *string sub () { return SandboxManager::getCallerIsolationDomain(); };
+        assertEq("python-thread", pgm.callFunction("py_call_here", reader));
+        assertEq("python-thread", pgm.callFunction("py_call_in_thread", reader));
     }
 
     # os.putenv() and os.unsetenv(), which os.environ uses, change the environment under the lock that serializes the
@@ -2323,7 +2279,8 @@ def f():
     # recursion that uses the C stack (ex: repr() of nested lists) raises RecursionError on a Qore thread with a small
     # stack: Python 3.11 - 3.13 count it with a counter sized for the stack of the main thread, which the module now
     # reduces for the remaining stack of the Qore thread (it changed the recursion limit of the thread state instead,
-    # which CPython ignores), and the stack overflowed (SIGBUS); Python 3.14 checks the stack itself
+    # which CPython ignores), and the stack overflowed (SIGBUS); Python 3.14 checks stack addresses
+    # against limits that the module supplies on musl, where CPython estimates the stack size
     smallStackRecursionTest() {
         if (Python::FreeThreading) {
             testSkip("Background threads with Python not supported with free-threading (PEP 703)");
@@ -6447,10 +6404,7 @@ int sub simple() {
 ", "interrupt");
         # creates the PythonProgram
         p.run();
-        SandboxManager sm();
-        # the sandboxed code calls a PythonProgram (run_loop()), which is an uncontrolled API: without the policy the
-        # call is refused and the Python loop never starts
-        sm.setUncontrolledApiPolicy(True);
+        SandboxManager sm = python_test_sandbox();
         p.setSandboxManager(sm);
 
         foreach string func in (("loop", "qore_loop")) {
@@ -6534,10 +6488,7 @@ sub start(Queue started) { pp.callFunction('start', started); }
 hash<auto> sub stop() { return pp.callFunction('stop'); }
 ", "interrupt_thread");
         pgm.run();
-        SandboxManager sm();
-        # start() and stop() of the sandboxed Program call a PythonProgram (an uncontrolled API); this test is about
-        # the interrupts, not about the uncontrolled-API policy
-        sm.setUncontrolledApiPolicy(True);
+        SandboxManager sm = python_test_sandbox();
         pgm.setSandboxManager(sm);
         Queue started();
         pgm.callFunction("start", started);
@@ -6629,10 +6580,7 @@ def simple_func():
 }
 ", "test");
 
-        SandboxManager sm();
-        # the sandboxed code creates and calls a PythonProgram, which is an uncontrolled API: this test is about the
-        # interrupt, not about the uncontrolled-API policy (callback-provenance.qtest tests that the policy refuses it)
-        sm.setUncontrolledApiPolicy(True);
+        SandboxManager sm = python_test_sandbox();
         p.setSandboxManager(sm);
 
         hash<auto> result = p.callFunction("test_interrupted_python_call", sm);

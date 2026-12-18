@@ -133,6 +133,24 @@ int main(void) {
     endif()
 endif()
 
+# CPython uses an estimated stack size on musl. Check for the stack protection API, which was
+# backported to 3.14, in both the headers and the library.
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND Python3_VERSION VERSION_GREATER_EQUAL 3.14)
+    include(CMakePushCheckState)
+    cmake_push_check_state(RESET)
+    set(CMAKE_REQUIRED_INCLUDES ${Python3_INCLUDE_DIRS})
+    set(CMAKE_REQUIRED_LIBRARIES ${Python3_LIBRARIES})
+    check_cxx_source_compiles("
+#include <Python.h>
+int main() {
+    return PyUnstable_ThreadState_SetStackProtection(nullptr, nullptr, 0);
+}" QORE_PYTHON_HAVE_STACK_PROTECTION)
+    cmake_pop_check_state()
+    if (QORE_PYTHON_HAVE_STACK_PROTECTION)
+        add_definitions(-DQORE_PYTHON_HAVE_STACK_PROTECTION)
+    endif()
+endif()
+
 # Check for C++17 (required for Python 3.13+ and inline thread_local).
 include(CheckCXXCompilerFlag)
 CHECK_CXX_COMPILER_FLAG("-std=c++17" COMPILER_SUPPORTS_CXX17)
