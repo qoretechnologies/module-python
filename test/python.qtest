@@ -2279,7 +2279,8 @@ def f():
     # recursion that uses the C stack (ex: repr() of nested lists) raises RecursionError on a Qore thread with a small
     # stack: Python 3.11 - 3.13 count it with a counter sized for the stack of the main thread, which the module now
     # reduces for the remaining stack of the Qore thread (it changed the recursion limit of the thread state instead,
-    # which CPython ignores), and the stack overflowed (SIGBUS); Python 3.14 checks the stack itself
+    # which CPython ignores), and the stack overflowed (SIGBUS); Python 3.14 checks stack addresses
+    # against limits that the module supplies on musl, where CPython estimates the stack size
     smallStackRecursionTest() {
         if (Python::FreeThreading) {
             testSkip("Background threads with Python not supported with free-threading (PEP 703)");

@@ -30,6 +30,11 @@
 #include <atomic>
 #include <pthread.h>
 
+#if defined(QORE_PYTHON_HAVE_STACK_PROTECTION) && !defined(__GLIBC__) && !defined(__ANDROID__)
+#define QORE_PYTHON_MUSL_STACK
+#include <unistd.h>
+#endif
+
 #include "QorePythonPrivateData.h"
 #include "QorePythonClass.h"
 #include "QoreLoader.h"
@@ -1950,6 +1955,41 @@ int QorePythonProgram::setRecursionLimit(ExceptionSink* xsink) {
     return checkPythonException(xsink);
 }
 
+#ifdef QORE_PYTHON_MUSL_STACK
+// CPython's hardware_stack_limits() estimates the stack size on musl. A Qore worker's fixed stack can be
+// much smaller. Keep CPython's behavior on the main thread, where musl reports only the current mapping
+// of a growable stack. Cache the bounds per native thread and apply them to each attached interpreter state.
+static bool setWorkerStackProtection(PyThreadState* python) {
+    struct Stack {
+        bool main = PyThread_get_thread_native_id() == static_cast<unsigned long>(getpid());
+        void* base = nullptr;
+        size_t size = 0;
+
+        Stack() {
+            pthread_attr_t attr;
+            if (!main && !pthread_getattr_np(pthread_self(), &attr)) {
+                if (pthread_attr_getstack(&attr, &base, &size)) {
+                    base = nullptr;
+                }
+                pthread_attr_destroy(&attr);
+            }
+        }
+    };
+    static thread_local const Stack stack;
+    if (stack.main) {
+        return true;
+    }
+    if (!stack.base) {
+        return false;
+    }
+    if (PyUnstable_ThreadState_SetStackProtection(python, stack.base, stack.size) < 0) {
+        PyErr_Clear();
+        return false;
+    }
+    return true;
+}
+#endif
+
 // setContext() - Acquire the Python execution context for the current thread
 //
 // This function manages thread state and GIL acquisition to allow safe Python API calls.
@@ -2394,6 +2434,12 @@ QorePythonThreadInfo QorePythonProgram::setContext(bool check_interrupt) const {
 
 
     QorePythonThreadInfo rv = {tss_state, t_state, ceval_state, released_other_interp_tstate, g_state, true};
+#ifdef QORE_PYTHON_MUSL_STACK
+    if (!setWorkerStackProtection(python)) {
+        releaseContext(rv);
+        return {nullptr, nullptr, nullptr, nullptr, PyGILState_UNLOCKED, false};
+    }
+#endif
 #ifdef QORE_PYTHON_TSTATE_C_RECURSION_COUNTER
     // Python 3.11 - 3.13 limit the recursion that uses the C stack (ex: repr() of nested containers) with a counter
     // in the thread state that is sized for the stack of the main thread (ex: 10000 levels), while a Qore thread can
