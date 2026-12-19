@@ -18,6 +18,8 @@
 %requires CpcLib
 %requires CpcPyLib
 
+%include "python-sandbox.q"
+
 %exec-class CallerProgramContextTest
 
 class CallerProgramContextTest inherits QUnit::Test {
@@ -133,8 +135,7 @@ class CallerProgramContextTest inherits QUnit::Test {
 
     # returns a sandboxed Program that may use Python, an uncontrolled API
     private Program sandboxed(string label, int opts = PO_NEW_STYLE) {
-        SandboxManager sm();
-        sm.setUncontrolledApiPolicy(True);
+        SandboxManager sm = python_test_sandbox();
         Program pgm(opts);
         pgm.setSandboxManager(sm);
         pgm.parse(Source, label);

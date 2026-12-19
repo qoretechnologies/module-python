@@ -156,7 +156,13 @@ thread reduce it further and restore their own reductions.  Only the counter can
 `_Py_CheckRecursiveCall()` compares the depth (the thread state's limit minus the counter) with the interpreter's
 limit and resets the counter if the depth is lower, so the module's former reduction of the thread state's limit
 (`recursion_limit`, `py_recursion_limit`) let the recursion continue.  CPython 3.14 checks the stack of the thread
-itself (`c_stack_soft_limit`).  The 3.11 - 3.13 parser has its own nesting limit (`MAXSTACK`), which the module cannot
+itself (`c_stack_soft_limit`). On musl Linux, CPython estimates the stack size, which can exceed a Qore worker's
+fixed stack. When the Python headers and library provide `PyUnstable_ThreadState_SetStackProtection`, the module
+sets the attached state's limits from the worker's pthread stack bounds. The main thread keeps CPython's limits
+because its stack can grow beyond the mapping musl reports. If the API is missing, the stack lookup fails or
+CPython rejects the bounds, the acquired context remains usable with CPython's existing limits. The module
+caches only successful stack lookups and retries a failed lookup on the next entry.
+The 3.11 - 3.13 parser has its own nesting limit (`MAXSTACK`), which the module cannot
 bound: parsing deeply nested code can overflow stacks below 512 KB.  Test: `smallStackRecursionTest()`.
 
 ## Lifetime of Qore Objects Used from Python

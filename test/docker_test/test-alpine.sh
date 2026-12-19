@@ -32,6 +32,7 @@ mkdir -p ${MODULE_SRC_DIR}/build
 cd ${MODULE_SRC_DIR}/build
 cmake .. -DCMAKE_BUILD_TYPE=debug -DCMAKE_INSTALL_PREFIX=${INSTALL_PREFIX}
 make -j${MAKE_JOBS}
+make check-python-first-use
 make install
 ln -s python*.qmod qoreloader.so
 # issue #4398: test the qoreloader.so module

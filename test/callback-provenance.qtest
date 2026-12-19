@@ -6,6 +6,8 @@
 %requires python
 %requires QUnit
 
+%include "python-sandbox.q"
+
 %exec-class ProvenanceTest
 
 class ProvenanceTest inherits QUnit::Test {
@@ -25,14 +27,12 @@ class ProvenanceTest inherits QUnit::Test {
         PythonProgram runtime("def make(reader):\n    return lambda: reader()\n", "provenance.py");
         Program sandbox(PO_NEW_STYLE);
         sandbox.parse("code sub make(object runtime, code reader) { return runtime.callFunction(\"make\", reader); }", "foreign-callback-factory");
-        SandboxManager sm();
-        sm.setFilesystemDefaultPolicy(False);
-        # this test is about the provenance of the callback, not about the uncontrolled-API policy: the sandboxed code
-        # must be allowed to call the Python runtime (an uncontrolled API) to obtain a callback at all
-        sm.setUncontrolledApiPolicy(True);
+        SandboxManager sm = python_test_sandbox();
         sandbox.setSandboxManager(sm);
         code trusted = runtime.callFunction("make", reader);
         code restricted = sandbox.callFunction("make", runtime, reader);
+        # Tighten the live policy after creation. Only the returned callback carries this manager.
+        sm.setFilesystemDefaultPolicy(False);
         assertEq("allowed", trusted());
         assertEq("FILESYSTEM-ACCESS-DENIED", restricted());
         Queue results();
@@ -66,8 +66,13 @@ class ProvenanceTest inherits QUnit::Test {
         }
         assertTrue(refused, "the sandbox called PythonProgram::callFunction() without the uncontrolled-API policy");
 
-        # the same sandbox with the policy set may call it
+        # The grant alone cannot satisfy the restrictions Python does not enforce.
         sm.setUncontrolledApiPolicy(True);
+        assertThrows("INVALID-FUNCTION-ACCESS", "FILESYSTEM", \sandbox.callFunction(), ("call", runtime));
+        sm.setFilesystemDefaultPolicy(True);
+        assertThrows("INVALID-FUNCTION-ACCESS", "NETWORK", \sandbox.callFunction(), ("call", runtime));
+        sm.setNetworkDefaultPolicy(True);
+        sm.setNetworkBindDefaultPolicy(True);
         assertEq(42, sandbox.callFunction("call", runtime));
     }
 
@@ -101,14 +106,12 @@ def clear():
         runtime.callFunction("prepare", reader, sub (string result) { results.push(result); });
         Program sandbox(PO_NEW_STYLE);
         sandbox.parse("code sub take(object runtime) { return runtime.callFunction(\"take\"); }", "callback-release");
-        SandboxManager sm();
-        sm.setFilesystemDefaultPolicy(False);
-        # this test is about the provenance of the callback, not about the uncontrolled-API policy: the sandboxed code
-        # must be allowed to call the Python runtime (an uncontrolled API) to obtain a callback at all
-        sm.setUncontrolledApiPolicy(True);
+        SandboxManager sm = python_test_sandbox();
         sandbox.setSandboxManager(sm);
         code restricted = sandbox.callFunction("take", runtime);
         runtime.callFunction("clear");
+        # Destruction must still run under the captured manager and its current policy.
+        sm.setFilesystemDefaultPolicy(False);
         remove restricted;
         assertEq("FILESYSTEM-ACCESS-DENIED", results.get(10s));
     }

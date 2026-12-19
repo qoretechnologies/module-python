@@ -40,6 +40,7 @@
 
 #include <qore/QoreForkHandler.h>
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -1151,28 +1152,64 @@ static QoreNamespace* python_get_program_namespace(QoreProgram* pgm) {
     return pyns;
 }
 
+// The constructor installs builtins in the Program, so selecting a winner after construction is too late.
+// Use the Program's recursive parse ownership also for callers (notably JNI) that do not already have it.
+// Never wait for parsing or main_ts_lck with a Python thread state attached. Restore it after releasing
+// our parse ownership, before running the requested command or import (qore#9433).
+static QorePythonProgram* python_ensure_program(QoreProgram* pgm, ExceptionSink* xsink, bool add_feature) {
+    auto* pypgm = static_cast<QorePythonProgram*>(pgm->getExternalData(QORE_PYTHON_MODULE_NAME));
+    if (!pypgm) {
+        static thread_local bool creating = false;
+        if (creating) {
+            // The constructor would try to take main_ts_lck recursively.
+            xsink->raiseException("PYTHON-INITIALIZATION-ERROR", "recursive Python interpreter initialization");
+            return nullptr;
+        }
+        std::optional<QorePythonReleaseGilHelper> release;
+        // Before 3.12 the unchecked current state can belong to another thread.
+#if PY_VERSION_HEX < 0x030C0000
+        if (_qore_PyCeval_GetGilLockedStatus() && qore_python_attached_thread_state()) {
+#else
+        if (qore_python_attached_thread_state()) {
+#endif
+            release.emplace();
+        }
+        ProgramRuntimeExternalParseContextHelper parse(pgm);
+        if (!parse) {
+            xsink->raiseException("PROGRAM-ERROR", "cannot initialize Python in a deleted Program");
+            return nullptr;
+        }
+        pypgm = static_cast<QorePythonProgram*>(pgm->getExternalData(QORE_PYTHON_MODULE_NAME));
+        if (!pypgm) {
+            struct CreationGuard {
+                CreationGuard() { creating = true; }
+                ~CreationGuard() { creating = false; }
+            } guard;
+            QoreNamespace* pyns = python_get_program_namespace(pgm);
+            pypgm = new QorePythonProgram(pgm, pyns, xsink);
+            // Even on initialization failure the Program owns the interpreter for cleanup.
+            pgm->setExternalData(QORE_PYTHON_MODULE_NAME, pypgm);
+            if (add_feature) {
+                pgm->addFeature(QORE_PYTHON_MODULE_NAME);
+            }
+            if (*xsink) {
+                return nullptr;
+            }
+        }
+    }
+    if (!pypgm->isValid()) {
+        xsink->raiseException("PYTHON-INTERPRETER-DELETED", "the Python interpreter is unavailable");
+        return nullptr;
+    }
+    return pypgm;
+}
+
 static void python_module_ns_init(QoreNamespace* rns, QoreNamespace* qns, ExceptionSink& xsink) {
     QoreProgram* pgm = getProgram();
     assert(pgm->getRootNS() == rns);
-    if (!pgm->getExternalData(QORE_PYTHON_MODULE_NAME)) {
-        QoreNamespace* pyns = python_get_program_namespace(pgm);
-        // NOTE: Use QoreProgramContextHelper instead of QoreExternalProgramContextHelper
-        // because QoreExternalProgramContextHelper uses runtime=true which triggers
-        // doTopLevelInstantiation(), setting tlpd->inst = true. This happens before the
-        // user's top-level local variables are defined (during %requires processing), so
-        // no variables are actually instantiated. When the helper destructs, tlpd->inst
-        // stays true even though no variables were instantiated. Later when runTopLevel()
-        // is called, it skips doTopLevelInstantiation because tlpd->inst is true, causing
-        // crashes when accessing top-level local variables defined after %requires python.
-        // QoreProgramContextHelper just sets the current program without triggering
-        // thread-local variable instantiation.
-        //
-        // QoreProgramContextHelper only manages the program context (save/restore), which raises no exceptions
-        QoreProgramContextHelper pch(pgm);
-        // an error is raised in the Program that loads the module; the invalid program is kept, so that its
-        // interpreter is released when the Program is deleted
-        pgm->setExternalData(QORE_PYTHON_MODULE_NAME, new QorePythonProgram(pgm, pyns, &xsink));
-    }
+    // A runtime context would instantiate top-level locals prematurely during %requires processing.
+    QoreProgramContextHelper pch(pgm);
+    python_ensure_program(pgm, &xsink, false);
 
 #ifndef Py_GIL_DISABLED
 #if PY_VERSION_HEX < 0x030C0000
@@ -1292,18 +1329,10 @@ static void python_module_parse_cmd(const QoreString& cmd, ExceptionSink* xsink)
         }
     }
 
-    QorePythonProgram* pypgm = static_cast<QorePythonProgram*>(pgm->getExternalData(QORE_PYTHON_MODULE_NAME));
-    //printd(5, "parse-cmd '%s' pypgm: %p pythonns: %p\n", arg.c_str(), pypgm, pypgm->getPythonNamespace());
+    QorePythonProgram* pypgm = python_ensure_program(pgm, xsink, true);
     if (!pypgm) {
-        QoreNamespace* pyns = python_get_program_namespace(pgm);
-        pypgm = new QorePythonProgram(pgm, pyns, xsink);
-        pgm->setExternalData(QORE_PYTHON_MODULE_NAME, pypgm);
-        pgm->addFeature(QORE_PYTHON_MODULE_NAME);
-        if (*xsink) {
-            return;
-        }
+        return;
     }
-
     i->second.cmd(xsink, arg, pypgm);
 }
 
@@ -1422,15 +1451,9 @@ static void py_mc_reset_python(ExceptionSink* xsink, QoreString& arg, QorePython
 
 // exported function
 extern "C" int python_module_import(ExceptionSink* xsink, QoreProgram* pgm, const char* module, const char* symbol) {
-    QorePythonProgram* pypgm = static_cast<QorePythonProgram*>(pgm->getExternalData(QORE_PYTHON_MODULE_NAME));
+    QorePythonProgram* pypgm = python_ensure_program(pgm, xsink, true);
     if (!pypgm) {
-        QoreNamespace* pyns = python_get_program_namespace(pgm);
-        pypgm = new QorePythonProgram(pgm, pyns, xsink);
-        pgm->setExternalData(QORE_PYTHON_MODULE_NAME, pypgm);
-        pgm->addFeature(QORE_PYTHON_MODULE_NAME);
-        if (*xsink) {
-            return -1;
-        }
+        return -1;
     }
     // the following call adds the class to the current program as well
     QorePythonHelper qph(pypgm, xsink);
