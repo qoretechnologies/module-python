@@ -5919,24 +5919,25 @@ QorePythonClass* QorePythonProgram::addClassToNamespaceIntern(ExceptionSink* xsi
     cname = cname_str.c_str();
 
     // create new class
-    std::unique_ptr<QorePythonClass> cls(new QorePythonClass(this, cname, full_path.c_str()));
+    auto* cls = new QorePythonClass(this, cname, full_path.c_str());
+    QoreClassHolder holder(cls);
 
     // add to nsset
     nsset.insert(nsi, full_path);
 
     // insert into map
-    clmap.insert(i, clmap_t::value_type(type, cls.get()));
+    clmap.insert(i, clmap_t::value_type(type, cls));
 
     //printd(5, "QorePythonProgram::addClassToNamespaceIntern() ns: '%s' cls: '%s' (%s id: %d)\n", ns->getName(),
     //  cls->getName(), type->tp_name, cls->getID());
 
-    QorePythonClass* rv = setupQorePythonClass(xsink, ns, type, cls, nsset, flags);
+    QorePythonClass* rv = setupQorePythonClass(xsink, ns, type, holder, nsset, flags);
     if (!rv) {
         // A base's metadata can raise an exception. Remove both mappings before the incomplete class is freed,
         // otherwise retrying the conversion finds a dangling Qore class (or reuses its reverse mapping).
         clmap.erase(type);
         nsset.erase(full_path);
-        py_cls_map_t::iterator pi = py_cls_map.find(cls.get());
+        py_cls_map_t::iterator pi = py_cls_map.find(cls);
         if (pi != py_cls_map.end()) {
             std::unique_ptr<PythonQoreClass> py_cls(pi->second);
             py_cls_map.erase(pi);
@@ -5955,7 +5956,8 @@ static bool qore_python_is_special_method_name(const char* name) {
 }
 
 QorePythonClass* QorePythonProgram::setupQorePythonClass(ExceptionSink* xsink, QoreNamespace* ns, PyTypeObject* type,
-        std::unique_ptr<QorePythonClass>& cls, strset_t& nsset, int flags) {
+        QoreClassHolder& holder, strset_t& nsset, int flags) {
+    auto* cls = static_cast<QorePythonClass*>(static_cast<QoreClass*>(holder));
     //printd(5, "QorePythonProgram::setupQorePythonClass() ns: '%s' cls: '%s' (%s) flags: %d\n", ns->getName(),
     //  cls->getName(), type->tp_name, flags);
     cls->addConstructor((void*)type, (q_external_constructor_t)execPythonConstructor, Public,
@@ -5965,7 +5967,7 @@ QorePythonClass* QorePythonProgram::setupQorePythonClass(ExceptionSink* xsink, Q
 
     // create Python mapping for QoreClass if necessary
     if (!PyQoreObjectType_Check(type)) {
-        new PythonQoreClass(this, type, *cls.get());
+        new PythonQoreClass(this, type, *cls);
     }
 
     // the Python types between the type and its nearest Qore base class (the Python type of a Qore class), if any
@@ -6033,23 +6035,23 @@ QorePythonClass* QorePythonProgram::setupQorePythonClass(ExceptionSink* xsink, Q
             QCF_NO_FLAGS, QDOM_UNCONTROLLED_API, boolTypeInfo);
     }
 
-    ns->addSystemClass(cls.get());
+    ns->addSystemClass(holder.release());
 
     printd(5, "QorePythonProgram::setupQorePythonClass() %s methods: %p\n", type->tp_name,
         type->tp_methods);
 
     // process the dict of the type, and of the Python base classes before a Qore base class, in method resolution order
     strset_t names;
-    addPythonTypeAttributes(type, cls.get(), names);
+    addPythonTypeAttributes(type, cls, names);
     if (qore_base) {
         for (PyTypeObject* t : python_bases) {
-            addPythonTypeAttributes(t, cls.get(), names);
+            addPythonTypeAttributes(t, cls, names);
         }
     }
 
-    addPythonClassMethods(type, cls.get());
+    addPythonClassMethods(type, cls);
 
-    return cls.release();
+    return cls;
 }
 
 void QorePythonProgram::addPythonClassMethods(PyTypeObject* type, QorePythonClass* cls) {

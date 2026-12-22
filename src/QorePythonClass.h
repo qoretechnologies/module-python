@@ -30,6 +30,7 @@
 #include "QorePythonPrivateData.h"
 
 #include <string>
+#include <type_traits>
 #include <vector>
 #include <memory>
 #include <map>
@@ -46,8 +47,6 @@ public:
     DLLLOCAL QorePythonClass(QorePythonProgram* pypgm, const char* name, const char* path);
 
     DLLLOCAL QorePythonClass(const QorePythonClass& old);
-
-    DLLLOCAL virtual ~QorePythonClass();
 
     //! Called when a class is copied for import
     DLLLOCAL virtual QoreClass* copyImport() {
@@ -105,6 +104,9 @@ public:
     DLLLOCAL static QoreValue methodGate(const QoreMethod& meth, void* m, QoreObject* self, QorePythonPrivateData* pd,
         const QoreListNode* args, q_rt_flags_t rtflags, ExceptionSink* xsink);
 
+protected:
+    DLLLOCAL ~QorePythonClass() override;
+
 private:
     QorePythonProgram* pypgm = nullptr;
 
@@ -118,5 +120,7 @@ private:
     DLLLOCAL QorePythonClass() {
     }
 };
+
+static_assert(!std::is_destructible<QorePythonClass>::value, "release Python classes through QoreClassHolder");
 
 #endif
