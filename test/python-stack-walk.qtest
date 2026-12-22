@@ -1,0 +1,69 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+# SPDX-License-Identifier: MIT
+
+%modern
+%no-child-restrictions
+%requires python
+%requires QUnit
+
+%exec-class PythonStackWalkTest
+
+class PythonStackWalkTest inherits QUnit::Test {
+    constructor() : QUnit::Test("Python stack walks", "1.0", \ARGV) {
+        addTestCase("repeated walks across Python interpreters", \walkTest());
+        addTestCase("another thread sees one placeholder", \foreignTest());
+        set_return_value(main());
+    }
+
+    walkTest() {
+        PythonProgram outer("def rec(n, cb):\n    return rec(n-1, cb) if n > 1 else cb()\n", "outer.py");
+        PythonProgram inner("def top(cb):\n    return bottom(cb)\ndef bottom(cb):\n    return cb()\n", "inner.py");
+        code read = auto sub () {
+            list<auto> first = map ($1.file, $1.function), get_thread_call_stack(), $1.lang == "Python";
+            list<auto> second = map ($1.file, $1.function), get_thread_call_stack(), $1.lang == "Python";
+            assertEq(first, second);
+            return first;
+        };
+        foreach int depth in ((1, 2, 5)) {
+            list<auto> expected = ();
+            for (int i = 0; i < depth; ++i) {
+                push expected, ("outer.py", "rec");
+            }
+            assertEq(expected, outer.callFunction("rec", depth, read));
+            code nested = auto sub () { return inner.callFunction("top", read); };
+            assertEq((("inner.py", "bottom"), ("inner.py", "top")) + expected,
+                outer.callFunction("rec", depth, nested));
+        }
+    }
+
+    foreignTest() {
+        PythonProgram p("def a(cb):\n    return b(cb)\ndef b(cb):\n    return cb()\n", "worker.py");
+        Queue ready();
+        Queue resume();
+        Queue done();
+        background sub () {
+            try {
+                p.callFunction("a", sub () {
+                    get_thread_call_stack();
+                    ready.push(gettid());
+                    resume.get(30s);
+                });
+                done.push("ok");
+            } catch (hash<ExceptionInfo> ex) {
+                done.push(ex.err);
+            }
+        }();
+        int tid = ready.get(30s);
+        list<auto> stack;
+        {
+            on_exit resume.push(True);
+            stack = get_all_thread_call_stacks(){tid};
+        }
+        assertEq("ok", done.get(30s));
+        assertEq(("<python_module_no_runtime_stack_info>",),
+            map $1.function, stack, $1.function == "<python_module_no_runtime_stack_info>");
+        assertFalse(inlist("worker.py", map $1.file, stack));
+    }
+}
