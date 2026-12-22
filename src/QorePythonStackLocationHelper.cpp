@@ -110,6 +110,43 @@ void QorePythonStackLocationHelper::checkInit() const {
     frames.swap(pending);
 }
 
+namespace {
+// A walk may start while reporting an exception. Save the raised exception of the active interpreter
+// before calling Python, and discard only errors of the walk when leaving that interpreter.
+struct StackWalkExceptionGuard {
+#if PY_VERSION_HEX >= 0x030C0000
+    PyObject* error = PyErr_GetRaisedException();
+
+    ~StackWalkExceptionGuard() {
+        PyErr_SetRaisedException(error);
+    }
+#else
+    PyObject* type;
+    PyObject* value;
+    PyObject* traceback;
+
+    StackWalkExceptionGuard() {
+        PyErr_Fetch(&type, &value, &traceback);
+    }
+
+    ~StackWalkExceptionGuard() {
+        PyErr_Restore(type, value, traceback);
+    }
+#endif
+};
+
+// A filesystem path decoded with surrogateescape or a synthetic qualified name may contain a
+// lone surrogate. Keep the frame and its callers. Other errors still fail the complete walk.
+const char* stackFrameText(PyObject* text) {
+    const char* value = PyUnicode_Check(text) ? PyUnicode_AsUTF8(text) : nullptr;
+    if (!value && PyErr_ExceptionMatches(PyExc_UnicodeEncodeError)) {
+        PyErr_Clear();
+        return "<unknown>";
+    }
+    return value;
+}
+}
+
 void QorePythonStackLocationHelper::readPythonStack(Frames& pending) const {
     QorePythonHelper qph(py_pgm);
     // the context cannot be acquired if the program is deleted by another thread (ex: an exception raised in this
@@ -118,6 +155,7 @@ void QorePythonStackLocationHelper::readPythonStack(Frames& pending) const {
         return;
     }
 
+    StackWalkExceptionGuard saved_error;
     // Resolve callables in the current interpreter. A cached main-interpreter
     // function carries its module dictionary and code objects into other interpreters.
     QorePythonReferenceHolder sys(PyImport_ImportModule("sys"));
@@ -191,16 +229,8 @@ void QorePythonStackLocationHelper::readPythonStack(Frames& pending) const {
         int line = PyCode_Addr2Line(code_obj, PyFrame_GetLasti(frame));
         // read from the code object's fields: an attribute lookup can fail, and a failed lookup returned NULL to
         // PyUnicode_AsUTF8()
-        const char* filename = PyUnicode_Check(code_obj->co_filename) ? PyUnicode_AsUTF8(code_obj->co_filename)
-            : nullptr;
-        // A filesystem path decoded with surrogateescape can contain lone surrogates. Keep the frame
-        // and its callers, but leave allocation failures to the normal stack failure path.
-        if (!filename && PyErr_ExceptionMatches(PyExc_UnicodeEncodeError)) {
-            PyErr_Clear();
-            filename = "<unknown>";
-        }
-        const char* funcname = PyUnicode_Check(code_obj->co_qualname) ? PyUnicode_AsUTF8(code_obj->co_qualname)
-            : nullptr;
+        const char* filename = stackFrameText(code_obj->co_filename);
+        const char* funcname = filename ? stackFrameText(code_obj->co_qualname) : nullptr;
         if (!filename || !funcname) {
             pending.clear();
             PyErr_Clear();

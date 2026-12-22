@@ -15,6 +15,8 @@ class PythonStackWalkTest inherits QUnit::Test {
         addTestCase("repeated walks across Python interpreters", \walkTest());
         addTestCase("another thread sees one placeholder", \foreignTest());
         addTestCase("an unencodable filename keeps all frames", \filenameTest());
+        addTestCase("an unencodable function name keeps all frames", \functionNameTest());
+        addTestCase("a pending Python exception survives a stack walk", \pendingTest());
         set_return_value(main());
     }
 
@@ -48,6 +50,48 @@ class PythonStackWalkTest inherits QUnit::Test {
         };
         assertEq((("good.py", "leaf"), ("<unknown>", "middle"), ("good.py", "outer")),
             p.callFunction("outer", read));
+    }
+
+    functionNameTest() {
+        PythonProgram p("def leaf(cb):\n    return cb()\ndef middle(cb):\n    return leaf(cb)\n"
+            "def outer(cb):\n    return middle(cb)\n"
+            "middle.__code__ = middle.__code__.replace(co_qualname=chr(0xdc80))\n", "good.py");
+        code read = auto sub () {
+            return map ($1.file, $1.function), get_thread_call_stack(), $1.lang == "Python";
+        };
+        assertEq((("good.py", "leaf"), ("good.py", "<unknown>"), ("good.py", "outer")),
+            p.callFunction("outer", read));
+    }
+
+    pendingTest() {
+        Program main_python(PO_NEW_STYLE | PO_NO_INHERIT_PROGRAM_DATA);
+        main_python.parse("sub run(string s) { Python::PythonProgram::evalStatement(s); }", "main-python");
+        try {
+            main_python.callFunction("run", "import qoreloader\n"
+                "if not hasattr(qoreloader, '_test_stack_error'):\n    raise RuntimeError('no hooks')\n");
+        } catch (hash<ExceptionInfo> ex) {
+            if (ex.desc.find("no hooks") >= 0) {
+                testSkip("requires the debug hook");
+            }
+            rethrow;
+        }
+        assertNothing(main_python.callFunction("run", "import qoreloader, sys
+def fail(*args):
+    raise RuntimeError('frame lookup failed')
+orig = sys._getframe
+try:
+    for lookup in (orig, fail):
+        sys._getframe = lookup
+        marker = ValueError('pending')
+        try:
+            qoreloader._test_stack_error(marker)
+        except ValueError as e:
+            assert e is marker
+        else:
+            raise AssertionError('missing exception')
+finally:
+    sys._getframe = orig
+"));
     }
 
     foreignTest() {
