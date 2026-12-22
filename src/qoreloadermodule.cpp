@@ -27,6 +27,9 @@
 #include "JavaLoader.h"
 #include "QoreMetaPathFinder.h"
 #include "QorePythonProgram.h"
+#ifdef DEBUG
+#include "QorePythonStackLocationHelper.h"
+#endif
 #include "PythonQoreCallable.h"
 #include "QorePythonSignalWakeup.h"
 #include "QorePythonInterpreterTypes.h"
@@ -89,6 +92,28 @@ static bool qoreloader_check_test_hook() {
     return true;
 }
 
+// Only C code can walk the stack with an exception still set in the interpreter.
+static PyObject* qoreloader_test_stack_error(PyObject*, PyObject* error) {
+    if (!qoreloader_check_test_hook()) {
+        return nullptr;
+    }
+    if (!PyExceptionInstance_Check(error)) {
+        PyErr_SetString(PyExc_TypeError, "expected an exception");
+        return nullptr;
+    }
+    QorePythonProgram* pgm = QorePythonProgram::getContextOrRaisePython();
+    if (!pgm) {
+        return nullptr;
+    }
+    QorePythonStackLocationHelper stack(pgm);
+    PyErr_SetObject(PyExceptionInstance_Class(error), error);
+    stack.getCallName();
+    if (!PyErr_Occurred()) {
+        PyErr_SetString(PyExc_AssertionError, "stack walk lost the exception");
+    }
+    return nullptr;
+}
+
 static PyObject* qoreloader_test_pause_next_deletion(PyObject* self, PyObject* args) {
     if (!qoreloader_check_test_hook()) {
         return nullptr;
@@ -135,6 +160,7 @@ static PyMethodDef qoreloader_methods[] = {
         "releases the mutex held since _test_hold_gil_mutex()"},
 #endif
 #ifdef DEBUG
+    {"_test_stack_error", qoreloader_test_stack_error, METH_O, "Walk the stack while raising an exception"},
     {"_test_pause_next_deletion", qoreloader_test_pause_next_deletion, METH_NOARGS, "Test hook of debug builds: the "
         "next deletion of a Python program stops before it releases its persistent references"},
     {"_test_wait_deletion_paused", qoreloader_test_wait_deletion_paused, METH_NOARGS, "Test hook of debug builds: "
