@@ -14,6 +14,7 @@ class PythonStackWalkTest inherits QUnit::Test {
     constructor() : QUnit::Test("Python stack walks", "1.0", \ARGV) {
         addTestCase("repeated walks across Python interpreters", \walkTest());
         addTestCase("another thread sees one placeholder", \foreignTest());
+        addTestCase("an unencodable filename keeps all frames", \filenameTest());
         set_return_value(main());
     }
 
@@ -36,6 +37,17 @@ class PythonStackWalkTest inherits QUnit::Test {
             assertEq((("inner.py", "bottom"), ("inner.py", "top")) + expected,
                 outer.callFunction("rec", depth, nested));
         }
+    }
+
+    filenameTest() {
+        PythonProgram p("def leaf(cb):\n    return cb()\ndef middle(cb):\n    return leaf(cb)\n"
+            "def outer(cb):\n    return middle(cb)\n"
+            "middle.__code__ = middle.__code__.replace(co_filename='a' + chr(0xdc80) + '.py')\n", "good.py");
+        code read = auto sub () {
+            return map ($1.file, $1.function), get_thread_call_stack(), $1.lang == "Python";
+        };
+        assertEq((("good.py", "leaf"), ("<unknown>", "middle"), ("good.py", "outer")),
+            p.callFunction("outer", read));
     }
 
     foreignTest() {

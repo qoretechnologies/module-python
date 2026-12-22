@@ -193,6 +193,12 @@ void QorePythonStackLocationHelper::readPythonStack(Frames& pending) const {
         // PyUnicode_AsUTF8()
         const char* filename = PyUnicode_Check(code_obj->co_filename) ? PyUnicode_AsUTF8(code_obj->co_filename)
             : nullptr;
+        // A filesystem path decoded with surrogateescape can contain lone surrogates. Keep the frame
+        // and its callers, but leave allocation failures to the normal stack failure path.
+        if (!filename && PyErr_ExceptionMatches(PyExc_UnicodeEncodeError)) {
+            PyErr_Clear();
+            filename = "<unknown>";
+        }
         const char* funcname = PyUnicode_Check(code_obj->co_qualname) ? PyUnicode_AsUTF8(code_obj->co_qualname)
             : nullptr;
         if (!filename || !funcname) {
