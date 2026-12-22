@@ -62,10 +62,7 @@ const std::string& QorePythonStackLocationHelper::getCallName() const {
         return python_no_call_name;
     }
     checkInit();
-    assert((unsigned)current < size());
-    //printd(5, "QorePythonStackLocationHelper::getCallName() this: %p %d/%d '%s'\n", this, (int)current, (int)size,
-    //    stack_call[current].c_str());
-    return stack_call[current];
+    return frames.empty() ? python_no_call_name : frames.front()->getCallName();
 }
 
 qore_call_t QorePythonStackLocationHelper::getCallType() const {
@@ -73,7 +70,6 @@ qore_call_t QorePythonStackLocationHelper::getCallType() const {
         return CT_BUILTIN;
     }
     checkInit();
-    assert((unsigned)current < size());
     return CT_USER;
 }
 
@@ -82,9 +78,7 @@ const QoreProgramLocation& QorePythonStackLocationHelper::getLocation() const {
         return python_loc_builtin.get();
     }
     checkInit();
-    assert((unsigned)current < size());
-    //printd(5, "QorePythonStackLocationHelper::getLocation() %s:%d (%s)\n", stack_loc[current].getFile(), stack_loc[current].getStartLine());
-    return stack_loc[current].get();
+    return frames.empty() ? python_loc_builtin.get() : frames.front()->getLocation();
 }
 
 const QoreStackLocation* QorePythonStackLocationHelper::getNext() const {
@@ -92,15 +86,7 @@ const QoreStackLocation* QorePythonStackLocationHelper::getNext() const {
         return stack_next;
     }
     checkInit();
-    assert((unsigned)current < size());
-    // issue #3169: reset the pointer after iterating all the information in the stack
-    // the exception stack can be iterated multiple times
-    ++current;
-    if ((unsigned)current < size()) {
-        return this;
-    }
-    current = 0;
-    return stack_next;
+    return frames.empty() ? stack_next : frames.front()->getNext();
 }
 
 void QorePythonStackLocationHelper::checkInit() const {
@@ -108,20 +94,23 @@ void QorePythonStackLocationHelper::checkInit() const {
     if (init) {
         return;
     }
+    // Reading the stack can itself call Python. A reentrant walk sees the fallback, as does a later
+    // walk if allocation throws before the complete chain has been published.
     init = true;
-
-    // no Python stack can be read if Python cannot be used
-    if (!python_shutdown) {
-        readPythonStack();
+    if (python_shutdown) {
+        return;
     }
-
-    if (!size()) {
-        stack_call.push_back(python_no_call_name);
-        stack_loc.push_back(python_loc_builtin);
+    Frames pending;
+    readPythonStack(pending);
+    const QoreStackLocation* next = stack_next;
+    for (auto i = pending.rbegin(); i != pending.rend(); ++i) {
+        (*i)->setNext(next);
+        next = i->get();
     }
+    frames.swap(pending);
 }
 
-void QorePythonStackLocationHelper::readPythonStack() const {
+void QorePythonStackLocationHelper::readPythonStack(Frames& pending) const {
     QorePythonHelper qph(py_pgm);
     // the context cannot be acquired if the program is deleted by another thread (ex: an exception raised in this
     // thread when the deletion cancels its Qore call): the Python stack cannot be read without it
@@ -161,11 +150,12 @@ void QorePythonStackLocationHelper::readPythonStack() const {
     // start with the innermost frame (depth 0)
     int depth = 0;
     while (getframe) {
-        QorePythonReferenceHolder args(PyTuple_New(1));
-        PyTuple_SET_ITEM(*args, 0, PyLong_FromLong(depth));
-
-        QorePythonReferenceHolder frame_obj(PyObject_CallObject(*getframe, *args));
-        if (PyErr_Occurred()) {
+        QorePythonReferenceHolder frame_obj(PyObject_CallFunction(*getframe, "i", depth));
+        if (!frame_obj) {
+            // ValueError is the normal end of sys._getframe(). Do not publish a partial stack on failure.
+            if (!PyErr_ExceptionMatches(PyExc_ValueError)) {
+                pending.clear();
+            }
             PyErr_Clear();
             break;
         }
@@ -175,12 +165,11 @@ void QorePythonStackLocationHelper::readPythonStack() const {
         }
         if (!begin_found && *frame_obj == begin_frame) {
             // the frames read so far are the frames of the calls from Qore that started later
-            stack_loc.clear();
-            stack_call.clear();
+            pending.clear();
             begin_found = true;
         }
 
-        if (!frame_obj || !PyFrame_Check(*frame_obj)) {
+        if (!PyFrame_Check(*frame_obj)) {
             break;
         }
         PyFrameObject* frame = reinterpret_cast<PyFrameObject*>(*frame_obj);
@@ -188,6 +177,11 @@ void QorePythonStackLocationHelper::readPythonStack() const {
         // a frame that runs no code object has no location: with Python 3.15, the code of a frame can be None
         // (issue #84: a Python thread that called Qore while its interpreter was interrupted); it is skipped
         QorePythonReferenceHolder code((PyObject*)PyFrame_GetCode(frame));
+        if (!code && PyErr_ExceptionMatches(PyExc_MemoryError)) {
+            pending.clear();
+            PyErr_Clear();
+            return;
+        }
         if (!code || !PyCode_Check(*code)) {
             PyErr_Clear();
             ++depth;
@@ -202,19 +196,20 @@ void QorePythonStackLocationHelper::readPythonStack() const {
         const char* funcname = PyUnicode_Check(code_obj->co_qualname) ? PyUnicode_AsUTF8(code_obj->co_qualname)
             : nullptr;
         if (!filename || !funcname) {
+            pending.clear();
             PyErr_Clear();
             break;
         }
         // get normalized path
         QorePythonReferenceHolder np_obj(normalizePath(filename));
-        if (!np_obj) {
+        filename = np_obj ? QorePythonProgram::getCString(*np_obj) : nullptr;
+        if (!filename) {
+            pending.clear();
+            PyErr_Clear();
             break;
         }
-        filename = QorePythonProgram::getCString(*np_obj);
 
-        QoreExternalProgramLocationWrapper loc(filename, line, line, nullptr, 0, QORE_PYTHON_LANG_NAME);
-        stack_loc.push_back(loc);
-        stack_call.push_back(funcname);
+        pending.emplace_back(std::make_unique<Frame>(*this, funcname, filename, line));
         ++depth;
     }
 }

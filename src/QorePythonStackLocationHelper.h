@@ -35,6 +35,7 @@
 
 #include "python-module.h"
 
+#include <memory>
 #include <vector>
 
 // forward reference
@@ -109,24 +110,47 @@ private:
     //! the number of calls from Qore into Python code when the Python code called Qore: the last one is the call of
     //! this Python code
     size_t entry_count = QorePythonEntryFrame::getCount();
-    mutable unsigned current = 0;
+    // The helper represents the first frame on the Qore stack. Each subsequent frame has a stable
+    // address, so looking ahead or starting another walk never changes the position of a reader.
+    class Frame final : public QoreExternalStackLocation {
+    public:
+        DLLLOCAL Frame(const QorePythonStackLocationHelper& helper, const char* name, const char* file, int line)
+                : helper(helper), name(name), loc(file, line, line, nullptr, 0, QORE_PYTHON_LANG_NAME) {
+        }
 
-    mutable std::vector<std::string> stack_call;
-    mutable std::vector<QoreExternalProgramLocationWrapper> stack_loc;
+        DLLLOCAL QoreProgram* getProgram() const override {
+            return helper.getProgram();
+        }
+        DLLLOCAL const AbstractStatement* getStatement() const override {
+            return helper.getStatement();
+        }
+        DLLLOCAL const std::string& getCallName() const override {
+            return name;
+        }
+        DLLLOCAL qore_call_t getCallType() const override {
+            return CT_USER;
+        }
+        DLLLOCAL const QoreProgramLocation& getLocation() const override {
+            return loc.get();
+        }
 
+    private:
+        const QorePythonStackLocationHelper& helper;
+        std::string name;
+        QoreExternalProgramLocationWrapper loc;
+    };
+
+    using Frames = std::vector<std::unique_ptr<Frame>>;
+    mutable Frames frames;
     mutable bool init = false;
 
     DLLLOCAL static std::string python_no_call_name;
     DLLLOCAL static QoreExternalProgramLocationWrapper python_loc_builtin;
 
-    DLLLOCAL size_t size() const {
-        return stack_call.size();
-    }
-
     DLLLOCAL void checkInit() const;
 
     //! reads the frames of the Python stack of the current thread, if the context of the program can be acquired
-    DLLLOCAL void readPythonStack() const;
+    DLLLOCAL void readPythonStack(Frames& pending) const;
 };
 
 #endif
