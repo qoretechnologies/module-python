@@ -34,6 +34,10 @@ p.issueModuleCmd("python", "import math");
 
     If the module defines \c __all__ (a list or another sequence of names), only the names in it are imported.
 
+    When a whole module is imported, a symbol that cannot be converted to %Qore is left out, as is a module in a
+    package whose symbols cannot be listed (ex: a proxy for a module that is not installed) or whose import fails when
+    it is first used.  An import that names such a symbol raises an exception.
+
     Automatically imported classes are created below \c Python in the namespace of their defining module
     (\c __module__), including base classes and classes re-exported by another module. For example, importing
     \c os creates \c Python::os::_Environ with the parent \c Python::collections::abc::MutableMapping; it does
@@ -49,8 +53,11 @@ p.issueModuleCmd("python", "import math");
     @section python_main_interpreter Libraries That Need the Main Interpreter
 
     The %Python code of each %Program runs in a %Python subinterpreter of its own.  Many %Python libraries with native
-    code do not support subinterpreters, for example TensorFlow, PyTorch, pandas, SciPy, scikit-learn and XGBoost:
-    importing them raises \c builtins.ImportError ("failed to import from subinterpreter due to exception").
+    code do not support subinterpreters, for example TensorFlow, PyTorch, pandas, SciPy, scikit-learn and XGBoost.
+    Importing such a library, or a part of it that is loaded when it is first used, may fail with
+    \c builtins.ImportError ("failed to import from subinterpreter due to exception"): %Python 3.13 and later run the
+    initialization of many native modules in the main interpreter first, where it conflicts with the copies of other
+    native modules, such as NumPy, that are already loaded in the subinterpreter.
 
     Set the environment variable \c QORE_PYTHON_MAIN_INTERPRETER to \c 1 to run the %Python code of a %Program in the
     main interpreter of the process, where these libraries work:

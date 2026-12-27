@@ -1003,11 +1003,18 @@ protected:
             const char* symbol, int filter, bool ignore_missing);
 
     //! Import the given symbol into the Qore program object
+    /** @param named true if the import names the symbol; false if all symbols of a module are imported: a value that
+        has no Qore equivalent is then left out instead of failing the import
+    */
     DLLLOCAL int importSymbol(ExceptionSink* xsink, PyObject* value, const char* module, const char* symbol,
-            int filter);
+            int filter, bool named);
 
     //! Imports the given module
-    DLLLOCAL int importModule(ExceptionSink* xsink, PyObject* mod, const char* module, int filter);
+    /** @param named true if the import names the module; false if it is imported with the package that contains it: a
+        module whose symbols cannot be listed is then left out instead of failing the import
+    */
+    DLLLOCAL int importModule(ExceptionSink* xsink, PyObject* mod, const char* module, int filter,
+            bool named = true);
 
     //! Saves the module in sys.modules
     DLLLOCAL int saveModule(const char* name, PyObject* mod);

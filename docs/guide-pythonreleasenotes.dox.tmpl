@@ -60,6 +60,9 @@
       <a href="https://github.com/qoretechnologies/qore/issues/5503">issue 5503</a>)
 
     <b>Bug Fixes:</b>
+    - importing a whole %Python module no longer fails if one of its symbols cannot be converted to %Qore or if a
+      module in the package cannot list its symbols, and an import that names a submodule whose own import fails raises
+      the exception instead of ignoring it; see @ref python_importguide
     - inspecting a %Python call stack more than once now returns the same frames, fixing missing or repeated
       frames and unbounded memory use when a %Qore exception crosses several %Python frames
       (<a href="https://github.com/qoretechnologies/qore/issues/9736">issue 9736</a>)

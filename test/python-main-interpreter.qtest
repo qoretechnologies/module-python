@@ -55,6 +55,7 @@ auto sub call2(string f) { return PythonProgram::evalExpression(f)(argv[0], argv
         addTestCase("Qore objects are released with the Program", \objectTest());
         addTestCase("a Qore object given to two Programs in turn", \sharedObjectTest());
         addTestCase("exceptions", \exceptionTest());
+        addTestCase("symbols that cannot be converted", \unusableSymbolTest());
         addTestCase("output is flushed at the end of the process", \flushTest());
         addTestCase("exit functions", \atexitTest());
         addTestCase("fork", \forkTest());
@@ -438,6 +439,36 @@ auto sub call2(string f) { return PythonProgram::evalExpression(f)(argv[0], argv
         assertEq(("QoreException", "TEST-ERROR", "x"), p.callFunction("call", "through",
             sub (auto v) { throw "TEST-ERROR", "x"; }));
         assertEq(3, p.callFunction("expr", "1 + 2"));
+    }
+
+    # importing a whole module leaves out what cannot be converted; naming the symbol raises an exception
+    unusableSymbolTest() {
+        TmpDir tmp("python-main-interpreter-");
+        mkdir(tmp.path + "/qmi_pkg");
+        File f();
+        f.open2(tmp.path + "/qmi_pkg/__init__.py", O_CREAT | O_TRUNC | O_WRONLY);
+        f.write("import sys, types\n"
+            "class Lazy(types.ModuleType):\n    def __dir__(self):\n        raise ModuleNotFoundError('missing')\n"
+            "lazy = Lazy('qmi_pkg.lazy')\nsys.modules['qmi_pkg.lazy'] = lazy\n"
+            "collision = {'': 'a', chr(0): 'b'}\ngood = 5\ndef func():\n    return 7\n"
+            # a submodule that is imported when it is first used, as in SciPy and XGBoost
+            "def __dir__():\n    return ['good', 'func', 'collision', 'lazy', 'broken']\n"
+            "def __getattr__(name):\n    if name == 'broken':\n        raise ImportError('broken submodule')\n"
+            "    raise AttributeError(name)\n");
+        f.close();
+        foreach string value in ("0", "1") {
+            Program p = program(value, sprintf("%%module-cmd(python) add-module-path %s\n"
+                "%%module-cmd(python) import qmi_pkg\nlist<auto> sub t() { return (Python::qmi_pkg::good, "
+                "Python::qmi_pkg::func()); }\n", tmp.path));
+            assertEq((5, 7), p.callFunction("t"));
+            delete p;
+            p = program(value, sprintf("%%module-cmd(python) add-module-path %s\n", tmp.path));
+            assertThrows("PYTHON-VALUE-ERROR", \p.issueModuleCmd(), ("python", "import qmi_pkg.collision"));
+            delete p;
+            p = program(value, sprintf("%%module-cmd(python) add-module-path %s\n", tmp.path));
+            assertThrows("builtins.ImportError", "broken submodule", \p.issueModuleCmd(),
+                ("python", "import qmi_pkg.broken"));
+        }
     }
 
     flushTest() {

@@ -386,7 +386,7 @@ a waiter of `QorePythonGilWait` (`qore_python_uses_shared_gil()`).  Tests: the s
 
 **Why.**  Python 3.13 and later run the init function of an extension with single-phase initialization in the main
 interpreter first, also when a subinterpreter imports it (`import_run_extension()` in CPython's `Python/import.c`).
-The init functions of pandas, SciPy, scikit-learn, XGBoost's dependencies and TensorFlow import numpy, which then runs
+The init functions of extensions of pandas, SciPy, scikit-learn and TensorFlow import numpy, which then runs
 in the main interpreter; numpy's `_multiarray_umath` is loaded once per process, and the subinterpreter has it already
 ("cannot load module more than once per process").  PyTorch fails in the same way in its own `torch._C`, whose init
 function runs again.  A plain CPython legacy subinterpreter without Qore fails identically, so no configuration of the

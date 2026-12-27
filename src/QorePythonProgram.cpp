@@ -7399,11 +7399,38 @@ int QorePythonProgram::import(ExceptionSink* xsink, const char* module, const ch
         return 0;
     }
 
-    return importModule(xsink, *mod, module, filter);
+    if (importModule(xsink, *mod, module, filter)) {
+        return -1;
+    }
+    if (!symbol) {
+        return 0;
+    }
+
+    // the whole module is imported also if the import names a symbol in it; a constant that cannot be converted is left
+    // out then, which is an error for the symbol that was named
+    QorePythonReferenceHolder value(PyObject_GetAttrString(*mod, symbol));
+    if (!value) {
+        // the module has no such symbol
+        if (PyErr_ExceptionMatches(PyExc_AttributeError)) {
+            PyErr_Clear();
+            return 0;
+        }
+        // ex: a submodule that the package imports when it is first used (scipy.linalg), whose import fails
+        if (!checkPythonException(xsink)) {
+            throw QoreStandardException("PYTHON-IMPORT-ERROR", "module '%s' failed to get symbol '%s'", module,
+                symbol);
+        }
+        return -1;
+    }
+    if (PyType_Check(*value) || PyModule_Check(*value) || PyCallable_Check(*value)) {
+        return 0;
+    }
+    PythonModuleContextHelper mch(this, module);
+    return importSymbol(xsink, *value, module, symbol, filter, true);
 }
 
 int QorePythonProgram::importModule(ExceptionSink* xsink, PyObject* mod, const char* module,
-    int filter) {
+    int filter, bool named) {
     PythonModuleContextHelper mch(this, module);
 
     // if the module has already been imported, then ignore
@@ -7498,6 +7525,15 @@ int QorePythonProgram::importModule(ExceptionSink* xsink, PyObject* mod, const c
         return 0;
     }
 
+    // ex: the proxy of a module that is loaded when it is first used (tensorflow.compat.v1.layers), whose module does
+    // not exist
+    if (!named) {
+        PyErr_Clear();
+        return 0;
+    }
+    if (checkPythonException(xsink)) {
+        return -1;
+    }
     throw QoreStandardException("PYTHON-IMPORT-ERROR", "module '%s' has no symbol directory", module);
 }
 
@@ -7535,7 +7571,7 @@ int QorePythonProgram::checkImportSymbol(ExceptionSink* xsink, const char* modul
         }
     }
 
-    return importSymbol(xsink, *value, module, symbol, filter);
+    return importSymbol(xsink, *value, module, symbol, filter, !ignore_missing);
 }
 
 int QorePythonProgram::findCreateQoreFunction(PyObject* value, const char* symbol, q_external_func_t func) {
@@ -7560,8 +7596,25 @@ int QorePythonProgram::findCreateQoreFunction(PyObject* value, const char* symbo
     return -1;
 }
 
+// returns true if the exception is not about the value that was converted: the code was interrupted, the process is to
+// exit or there is no memory
+static bool qore_python_must_propagate(ExceptionSink& xsink) {
+    if (qore_check_cancel(nullptr, "Python import")) {
+        return true;
+    }
+    QoreValue err(xsink.getExceptionErr());
+    QoreStringValueHelper str(err);
+    for (const char* name : {"PROGRAM-INTERRUPTED", "PYTHON-INTERPRETER-DELETED", "builtins.KeyboardInterrupt",
+        "builtins.SystemExit", "builtins.MemoryError"}) {
+        if (!strcmp(str->c_str(), name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 int QorePythonProgram::importSymbol(ExceptionSink* xsink, PyObject* value, const char* module,
-        const char* symbol, int filter) {
+        const char* symbol, int filter, bool named) {
     if (!value) {
         if (!checkPythonException(xsink)) {
             xsink->raiseException("PYTHON-IMPORT-ERROR", "module '%s' returned null for symbol '%s'", module, symbol);
@@ -7603,7 +7656,7 @@ int QorePythonProgram::importSymbol(ExceptionSink* xsink, PyObject* value, const
 
     if (PyModule_Check(value)) {
         QoreStringMaker sub_module("%s::%s", module, symbol);
-        return importModule(xsink, value, sub_module.c_str(), filter);
+        return importModule(xsink, value, sub_module.c_str(), filter, named);
     }
 
     if (filter & IF_NO_CONSTANTS) {
@@ -7612,9 +7665,26 @@ int QorePythonProgram::importSymbol(ExceptionSink* xsink, PyObject* value, const
 
     //printd(5, "QorePythonProgram::importSymbol() adding const %s.%s = '%s'\n", module, symbol,
     //  Py_TYPE(value)->tp_name);
-    ValueHolder v(getQoreValue(xsink, value), xsink);
-    if (*xsink) {
-        return -1;
+    ValueHolder v(xsink);
+    if (named) {
+        v = getQoreValue(xsink, value);
+        if (*xsink) {
+            return -1;
+        }
+    } else {
+        // a value that cannot be converted to Qore (ex: a dict with keys that differ only after a null character, or
+        // unittest.mock.call, which has every attribute) is left out when all symbols of a module are imported: the
+        // import does not fail for a symbol that was not asked for
+        ExceptionSink value_xsink;
+        v = getQoreValue(&value_xsink, value);
+        if (value_xsink) {
+            if (qore_python_must_propagate(value_xsink)) {
+                xsink->assimilate(value_xsink);
+                return -1;
+            }
+            value_xsink.clear();
+            return 0;
+        }
     }
     // skip empty values
     if (!v) {
