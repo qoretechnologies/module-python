@@ -57,6 +57,10 @@ fi
 make -j${MAKE_JOBS}
 make check-python-first-use
 make install
+
+# Verify Doxygen input validation (qore#9304)
+${PYTHON} -I "${MODULE_SRC_DIR}/test/test_check_dox_inputs.py" -v
+
 ln -s python*.qmod qoreloader.so
 # issue #4398: test the qoreloader.so module
 ${PYTHON} -c "import qoreloader;from qore.__root__.Qore.Thread import Counter;c = Counter();c.waitForZero()"
