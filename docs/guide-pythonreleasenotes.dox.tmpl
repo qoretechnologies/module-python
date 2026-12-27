@@ -40,6 +40,10 @@
       interrupted with \c PROGRAM-INTERRUPTED (see @ref python_interrupts;
       <a href="https://github.com/qoretechnologies/qore/issues/5502">issue 5502</a>)
     - Added the @ref Python::PythonVersion "PythonVersion" constant providing the Python version string
+    - %Python libraries that do not work in subinterpreters, such as TensorFlow, PyTorch, pandas and scikit-learn, can
+      be used from %Qore, Java and Kotlin by setting the environment variable \c QORE_PYTHON_MAIN_INTERPRETER; see
+      @ref python_main_interpreter and @ref Python::PythonProgram::isMainInterpreter()
+      "PythonProgram::isMainInterpreter()"
     - Added @ref Python::PythonProgram::getAttribute() "PythonProgram::getAttribute()" and
       @ref Python::PythonProgram::setAttribute() "PythonProgram::setAttribute()" to read and set the global variables
       of a %Python program (<a href="https://github.com/qoretechnologies/qore/issues/5501">issue 5501</a>)

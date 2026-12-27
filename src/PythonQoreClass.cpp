@@ -691,6 +691,15 @@ void PythonQoreClass::deregisterProxy(PyQoreObject* self) {
     }
 }
 
+void PythonQoreClass::forgetProxies(PyInterpreterState* interp) {
+    AutoLocker al(qpy_proxy_lock);
+    // deregisterProxy() ignores an object that is not in the map
+    proxy_map_t::iterator i = proxy_map.lower_bound(proxy_map_t::key_type(interp, nullptr));
+    while (i != proxy_map.end() && i->first.first == interp) {
+        i = proxy_map.erase(i);
+    }
+}
+
 PyObject* PythonQoreClass::wrap(QoreObject* obj) {
     PyQoreObject* self = (PyQoreObject*)py_type->tp_alloc(py_type, 0);
     if (!self) {

@@ -41,6 +41,7 @@
 #include "PythonQoreClass.h"
 #include "QoreMetaPathFinder.h"
 #include "QorePythonSignalWakeup.h"
+#include "QorePythonInterpreterTypes.h"
 
 #include "PythonCallableCallReferenceNode.h"
 #include "PythonQoreCallable.h"
@@ -271,7 +272,19 @@ void QorePythonProgram::unregisterForkHandlers() {
     qore_unregister_fork_handler(py_thr_lck_fork_reg);
     py_thr_lck_fork_reg = nullptr;
 }
+//! returns true if a sandbox governs the running code; true also if that cannot be determined (fail closed)
+static bool qore_python_code_is_sandboxed() noexcept {
+    try {
+        return QoreSandboxCapture().isSandboxed();
+    } catch (...) {
+        return true;
+    }
+}
+
 unsigned QorePythonProgram::pgm_count = 0;
+QorePythonProgram* QorePythonProgram::main_program = nullptr;
+std::atomic<bool> QorePythonProgram::main_program_used{false};
+uint64_t QorePythonProgram::main_program_first_state = 0;
 
 QorePythonProgram::QorePythonProgram() : save_object_callback(nullptr) {
     printd(5, "QorePythonProgram::QorePythonProgram() this: %p\n", this);
@@ -329,7 +342,7 @@ void QorePythonProgram::initForInterpreter(PyThreadState* python) {
     needs_deregistration = qpy_register(this);
 }
 
-QorePythonProgram::QorePythonProgram(QoreProgram* qpgm, QoreNamespace* pyns, ExceptionSink* xsink)
+QorePythonProgram::QorePythonProgram(QoreProgram* qpgm, QoreNamespace* pyns, ExceptionSink* xsink, bool use_main)
         : qpgm(qpgm), qpgm_id(qpgm ? qpgm->getProgramId() : QORE_PYTHON_NO_PROGRAM_ID), pyns(pyns),
         save_object_callback(nullptr) {
     // the code of the interpreter on threads that Python creates is governed by the sandbox of the code that creates
@@ -345,17 +358,40 @@ QorePythonProgram::QorePythonProgram(QoreProgram* qpgm, QoreNamespace* pyns, Exc
     // - setContext/releaseContext: py_thr_lck (brief) -> GIL (no conflict with main_ts_lck)
     MainThreadStateLockHelper mts_al(main_ts_lck);
 
-    QorePythonGilHelper qpgh;
-
     ExceptionSink local_xsink;
     if (!xsink) {
         xsink = &local_xsink;
     }
-    if (createInterpreter(qpgh, xsink)) {
+
+    // a C++ exception does not leave the constructor once the program has claimed the main interpreter or created its
+    // own: the destructor would not run, and the claim and the thread states would refer to the freed object; the
+    // program is invalid then, and its owner deletes it with its interpreter
+    try {
+        if (use_main && claimMainInterpreter()) {
+            init_failed = initMainInterpreter(xsink);
+        } else {
+            QorePythonGilHelper qpgh;
+            init_failed = createInterpreter(qpgh, xsink) || initModules(xsink);
+        }
+    } catch (AbstractException& e) {
+        e.convert(xsink);
+        init_failed = true;
+    } catch (const std::exception& e) {
+        xsink->raiseException("PYTHON-COMPILE-ERROR", "cannot initialize the Python interpreter: %s", e.what());
+        init_failed = true;
+    }
+    if (init_failed) {
+        // the main interpreter was claimed, but no thread state of the program is registered yet
+        if (claimed_main && !main_prepared) {
+            unclaimMainInterpreter();
+        }
         valid = false;
         return;
     }
+    needs_deregistration = qpy_register(this);
+}
 
+int QorePythonProgram::initModules(ExceptionSink* xsink) {
     // ensure that the __main__ module is created
     // returns a borrowed reference
     module = PyImport_AddModule("__main__");
@@ -366,8 +402,7 @@ QorePythonProgram::QorePythonProgram(QoreProgram* qpgm, QoreNamespace* pyns, Exc
     // module) or values with Qore equivalents (True, False, None)
     import(xsink, "builtins", nullptr, IF_ALL | IF_NO_CONSTANTS);
     if (*xsink) {
-        valid = false;
-        return;
+        return -1;
     }
 
     // returns a borrowed reference
@@ -384,12 +419,125 @@ QorePythonProgram::QorePythonProgram(QoreProgram* qpgm, QoreNamespace* pyns, Exc
         if (!checkPythonException(xsink)) {
             xsink->raiseException("PYTHON-COMPILE-ERROR", "cannot load the 'qoreloader' module");
         }
-        valid = false;
-        return;
+        return -1;
     }
 
     PyDict_SetItemString(module_dict, "qoreloader", *qoreloader);
-    needs_deregistration = qpy_register(this);
+    return 0;
+}
+
+// returns true if QORE_PYTHON_MAIN_INTERPRETER is set to a true value
+static bool qore_python_use_main_interpreter() {
+    QoreEnvironmentValue value("QORE_PYTHON_MAIN_INTERPRETER");
+    return value.c_str() && q_parse_bool(value.c_str());
+}
+
+bool QorePythonProgram::mayUseMainInterpreter(QoreProgram* pgm) {
+    if (!qore_python_use_main_interpreter() || qore_python_is_host()
+        || (pgm->getParseOptions() & PO_NO_UNCONTROLLED_APIS) || qore_python_code_is_sandboxed()) {
+        return false;
+    }
+    QoreSandboxManagerHelper smh(pgm);
+    return !smh;
+}
+
+bool QorePythonProgram::isMainInterpreterRefused() const {
+    if (!claimed_main || !qpgm) {
+        return false;
+    }
+    QoreSandboxManagerHelper smh(qpgm);
+    return static_cast<bool>(smh);
+}
+
+bool QorePythonProgram::claimMainInterpreter() {
+    AutoLocker al(py_thr_lck);
+    checkForkIntern();
+    if (main_program) {
+        return false;
+    }
+    main_program = this;
+    main_program_used = true;
+    // set when the interpreter is prepared: no thread belongs to the program until then
+    main_program_first_state = UINT64_MAX;
+    claimed_main = true;
+    return true;
+}
+
+bool QorePythonProgram::isMainProgramState(PyThreadState* state) {
+    if (!main_program_used) {
+        return false;
+    }
+    AutoLocker al(py_thr_lck);
+    return main_program && main_program->owned_thread_states.find(state) != main_program->owned_thread_states.end();
+}
+
+void QorePythonProgram::unclaimMainInterpreter() {
+    AutoLocker al(py_thr_lck);
+    assert(claimed_main && main_program == this);
+    main_program = nullptr;
+    claimed_main = false;
+    interpreter = nullptr;
+}
+
+int QorePythonProgram::initMainInterpreter(ExceptionSink* xsink) {
+    {
+        QorePythonGilHelper qpgh;
+        if (!qpgh.isInitialized()) {
+            if (python_fork_lost) {
+                qore_python_raise_fork_error(xsink);
+            } else {
+                xsink->raiseException("PYTHON-COMPILE-ERROR", "cannot use the main Python interpreter: the Python "
+                    "library has been shut down");
+            }
+            unclaimMainInterpreter();
+            return -1;
+        }
+        // before Python 3.13, the threading module takes the thread state that imports it as the one of its main
+        // thread, which ends with the state: it must not be a state of this program, which is deleted before the
+        // interpreter
+        QorePythonReferenceHolder threading(PyImport_ImportModule("threading"));
+        if (!threading) {
+            PyErr_Clear();
+        }
+        interpreter = PyInterpreterState_Main();
+    }
+
+    // the state of this thread in the program is created here, as for any other thread that uses the program
+    QorePythonHelper qph(this);
+    if (!qph.isValid()) {
+        unclaimMainInterpreter();
+        xsink->raiseException("PYTHON-COMPILE-ERROR", "cannot use the main Python interpreter");
+        return -1;
+    }
+    {
+        PyThreadState* state = PyThreadState_Get();
+        AutoLocker al(py_thr_lck);
+        checkForkIntern();
+        main_program_first_state = PyThreadState_GetID(state);
+        ++pgm_count;
+        main_prepared = true;
+    }
+
+    // the program gets a __main__ module of its own, so that it does not see the globals of a program that used the
+    // interpreter before
+    QorePythonReferenceHolder main_module(PyModule_New("__main__"));
+    // returns a borrowed reference
+    QorePythonReferenceHolder old_main(main_module ? PyImport_AddModule("__main__") : nullptr);
+    if (old_main) {
+        old_main.py_ref();
+    }
+    if (!old_main || PyModule_AddObjectRef(*main_module, "__builtins__", PyImport_AddModule("builtins"))
+        || PyDict_SetItemString(PyImport_GetModuleDict(), "__main__", *main_module)) {
+        if (!checkPythonException(xsink)) {
+            xsink->raiseException("PYTHON-COMPILE-ERROR", "cannot create the '__main__' module");
+        }
+        return -1;
+    }
+    saved_main_module = old_main.release();
+    // Python's own recursion limit is kept, as in a process that Python hosts: libraries rely on it (importing
+    // TensorFlow's API needs more levels than the limit that a program with its own interpreter gets), and the
+    // recursion that uses the C stack is bounded for each thread (see setContext())
+    return initModules(xsink);
 }
 
 QorePythonProgram::QorePythonProgram(const QoreString& source_code, const QoreString& source_label, int start,
@@ -520,15 +668,6 @@ void QorePythonProgram::createQoreProgram() {
     //  qpgm->getRootNS());
 }
 
-//! returns true if a sandbox governs the running code; true also if that cannot be determined (fail closed)
-static bool qore_python_code_is_sandboxed() noexcept {
-    try {
-        return QoreSandboxCapture().isSandboxed();
-    } catch (...) {
-        return true;
-    }
-}
-
 int QorePythonProgram::checkSandboxedUse(const QorePythonProgram* owner, const char* what, const char* class_name,
         const char* method_name, ExceptionSink* xsink) {
     // the imported functions and classes of the Program of the calling code, which in the code of a library that
@@ -584,6 +723,123 @@ static PyThreadState* qore_python_running_thread_state() {
 #endif
 }
 
+// returns true if the module was made for a Qore or Java namespace: its loader or its type is one of qoreloader's
+static bool qore_python_is_qore_module(const QorePythonInterpreterTypes& types, PyObject* mod) {
+    if (types.module_namespace && PyObject_TypeCheck(mod, types.module_namespace)) {
+        return true;
+    }
+    QorePythonReferenceHolder spec(PyObject_GetAttrString(mod, "__spec__"));
+    QorePythonReferenceHolder loader(spec ? PyObject_GetAttrString(*spec, "loader") : nullptr);
+    if (!loader) {
+        PyErr_Clear();
+        return false;
+    }
+    return Py_TYPE(*loader) == types.qore_loader || Py_TYPE(*loader) == types.java_loader;
+}
+
+// flushes sys.stdout and sys.stderr of the current interpreter
+static void qore_python_flush_output() {
+    for (const char* name : {"stdout", "stderr"}) {
+        // returns a borrowed reference; the stream is kept, as flushing it can run Python code
+        QorePythonReferenceHolder stream(PySys_GetObject(name));
+        if (!stream) {
+            continue;
+        }
+        stream.py_ref();
+        if (*stream != Py_None) {
+            QorePythonReferenceHolder rv(PyObject_CallMethod(*stream, "flush", nullptr));
+            if (!rv) {
+                PyErr_WriteUnraisable(*stream);
+            }
+        }
+    }
+}
+
+void QorePythonProgram::runMainExitFunctions() {
+    if (!main_program_used || !qore_python_pgm) {
+        return;
+    }
+    // the calling thread can be another one than the thread that initialized Python (ex: a shutdown hook of a JVM):
+    // it gets a state of its own in the global program
+    QorePythonHelper qph(qore_python_pgm);
+    if (!qph.isValid()) {
+        return;
+    }
+    QorePythonReferenceHolder mod(PyImport_ImportModule("atexit"));
+    // reports the exceptions that the functions raise and removes the functions
+    QorePythonReferenceHolder rv(mod ? PyObject_CallMethod(*mod, "_run_exitfuncs", nullptr) : nullptr);
+    if (!rv) {
+        PyErr_WriteUnraisable(nullptr);
+    }
+    qore_python_flush_output();
+}
+
+void QorePythonProgram::cleanMainInterpreter() {
+    assert(claimed_main);
+    // an exception left by the last code that ran has no reader
+    PyErr_Clear();
+    // the interpreter does not end with the program, so its output streams are flushed here
+    qore_python_flush_output();
+
+    // the next program gets the modules of its own Qore Program: the ones made for the namespaces of this one are
+    // removed; the modules of Python libraries stay loaded
+    // returns a borrowed reference
+    PyObject* modules = PyImport_GetModuleDict();
+    // an attribute of a module can be read by Python code, which can change sys.modules
+    QorePythonReferenceHolder items(PyDict_Items(modules));
+    const QorePythonInterpreterTypes* types = qore_python_get_interpreter_types();
+    for (Py_ssize_t i = 0, size = items ? PyList_GET_SIZE(*items) : 0; i < size; ++i) {
+        PyObject* item = PyList_GET_ITEM(*items, i);
+        PyObject* name = PyTuple_GET_ITEM(item, 0);
+        const char* str = PyUnicode_Check(name) ? PyUnicode_AsUTF8(name) : nullptr;
+        if (!str) {
+            // ex: a name that cannot be encoded in UTF-8; no Python code is called with an exception set
+            PyErr_Clear();
+        }
+        if ((str && main_module_names.find(str) != main_module_names.end())
+            || (types && qore_python_is_qore_module(*types, PyTuple_GET_ITEM(item, 1)))) {
+            if (PyDict_DelItem(modules, name)) {
+                PyErr_Clear();
+            }
+        }
+        PyErr_Clear();
+    }
+    main_module_names.clear();
+
+    if (saved_main_module) {
+        if (PyDict_SetItemString(modules, "__main__", *saved_main_module)) {
+            PyErr_Clear();
+        }
+        saved_main_module.purge();
+    }
+    PyErr_Clear();
+}
+
+void QorePythonProgram::releaseMainInterpreter() {
+    assert(claimed_main);
+    py_thr_set_t states;
+    {
+        QorePythonGilHelper pgh;
+        if (pgh.isInitialized()) {
+            {
+                AutoLocker al(py_thr_lck);
+                checkForkIntern();
+                states.swap(owned_thread_states);
+            }
+            // no thread uses the program any more, so none of its states is attached; the states of threads that
+            // Python created belong to Python
+            for (PyThreadState* state : states) {
+                qore_py_set_bound_gilstate(state, 0);
+                PyThreadState_Clear(state);
+                PyThreadState_Delete(state);
+            }
+            // the Python objects of Qore objects that Python code still holds are not used for the next program
+            PythonQoreClass::forgetProxies(PyInterpreterState_Main());
+        }
+    }
+    unclaimMainInterpreter();
+}
+
 QorePythonProgram* QorePythonProgram::getThreadContext() {
     // A PythonProgram can share its parent QoreProgram while owning a different
     // Python interpreter. Its wrappers must be cached in the executing program.
@@ -598,7 +854,16 @@ QorePythonProgram* QorePythonProgram::getThreadContext() {
         // interpreter. CPython owns the attached state for the duration of this call.
         AutoLocker al(py_thr_lck);
         checkForkIntern();
+        // the main interpreter can have two programs: the one that claimed it and the global one; the threads that
+        // Python created since it was claimed belong to the former
+        if (main_program && main_program->interpreter == current->interp && main_program->qpgm
+            && PyThreadState_GetID(current) >= main_program_first_state) {
+            return main_program;
+        }
         for (const auto& entry : py_thr_map) {
+            if (entry.first == main_program) {
+                continue;
+            }
             if (entry.first->interpreter == current->interp && entry.first->qpgm) {
                 return const_cast<QorePythonProgram*>(entry.first);
             }
@@ -1286,6 +1551,11 @@ void QorePythonProgram::deleteIntern(ExceptionSink* xsink) {
     }
 
     if (interpreter) {
+        // the objects of a program whose creation failed are released in its interpreter as well, with the GIL; no
+        // other thread can use it
+        if (init_failed) {
+            valid = true;
+        }
         // the Python code that other Qore threads run in the interpreter is interrupted (KeyboardInterrupt, raised as
         // PYTHON-INTERPRETER-DELETED in Qore), so that they leave it; a thread blocked in a call (ex: time.sleep())
         // leaves it when the call returns
@@ -1372,8 +1642,16 @@ void QorePythonProgram::deleteIntern(ExceptionSink* xsink) {
                 }
             }
 
+            if (claimed_main) {
+                cleanMainInterpreter();
+            }
             module.purge();
             python_code.purge();
+            if (claimed_main) {
+                // as at the end of an interpreter: the objects in reference cycles, such as the functions of the
+                // __main__ module, are released, with the Qore objects that they hold, while the Program exists
+                PyGC_Collect();
+            }
 
             // Remove bridge methods before releasing the types. Bound methods
             // that survive own their metadata through their Python capsules.
@@ -1557,6 +1835,8 @@ void QorePythonProgram::deleteIntern(ExceptionSink* xsink) {
 
             interpreter = nullptr;
             owns_interpreter = false;
+        } else if (claimed_main) {
+            releaseMainInterpreter();
         }
         for (auto& i : py_cls_map) {
             delete i.second;
@@ -1772,7 +2052,10 @@ int QorePythonProgram::createInterpreter(QorePythonGilHelper& qpgh, ExceptionSin
             .allow_exec = 1,
             .allow_threads = 1,
             .allow_daemon_threads = 1,
-            .check_multi_interp_extensions = 0,
+            // a library with single-phase initialization that is loaded in the main interpreter is initialized there
+            // again when a subinterpreter imports it, which overwrites the static data that the first copy uses
+            // (PyTorch then crashes): with the check, CPython refuses the import with ImportError instead
+            .check_multi_interp_extensions = qore_python_use_main_interpreter() || main_program_used ? 1 : 0,
             .gil = PyInterpreterConfig_SHARED_GIL,
         };
         python = nullptr;
@@ -2034,6 +2317,9 @@ QorePythonThreadInfo QorePythonProgram::setContext(bool check_interrupt) const {
 
     // Check for interrupt before acquiring any state (only if requested)
     if (check_interrupt) {
+        if (isMainInterpreterRefused()) {
+            return {nullptr, nullptr, nullptr, nullptr, PyGILState_UNLOCKED, false};
+        }
         if (qore_check_cancel(nullptr, "Python execution")) {
             return {nullptr, nullptr, nullptr, nullptr, PyGILState_UNLOCKED, false};
         }
@@ -7046,6 +7332,14 @@ int QorePythonProgram::saveModule(const char* name, PyObject* mod) {
     printd(5, "QorePythonProgram::saveModule() modules: %p '%s' %s\n", *modules, name, Py_TYPE(*modules)->tp_name);
     if (!PyDict_Check(*modules)) {
         return -1;
+    }
+    if (claimed_main) {
+        try {
+            main_module_names.insert(name);
+        } catch (const std::bad_alloc&) {
+            PyErr_NoMemory();
+            return -1;
+        }
     }
     return PyDict_SetItemString(*modules, name, mod);
 }

@@ -81,6 +81,12 @@ public:
     */
     DLLLOCAL static PyObject* findProxy(QoreObject* obj);
 
+    //! Forgets the Python objects of the Qore objects in the interpreter, which exist as long as they are referenced
+    /** Called when a program gives up an interpreter that is not deleted: the next program creates its own Python
+        objects, as the Python types of these are the ones of the program that gives up the interpreter
+    */
+    DLLLOCAL static void forgetProxies(PyInterpreterState* interp);
+
     //! returns a new base type of the Python types of Qore classes for the current interpreter (see
     //! QorePythonInterpreterTypes)
     DLLLOCAL static PyObject* createBaseType();

@@ -79,6 +79,8 @@ DLLLOCAL extern QorePythonClass* QC_PYTHONBASEOBJECT;
 DLLLOCAL extern qore_classid_t CID_PYTHONBASEOBJECT;
 
 DLLLOCAL extern bool python_shutdown;
+//! returns true if Python hosts the process: the module did not initialize the Python library
+DLLLOCAL bool qore_python_is_host();
 //! true while a Python process that hosts Qore exits (see qoreloader_atexit()): the threads that use Python programs
 //! are not cancelled or waited for, as Python abandons daemon threads
 DLLLOCAL extern bool qore_python_exiting;

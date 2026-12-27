@@ -39,6 +39,7 @@
 #include "QorePythonPrivateData.h"
 #include "QorePythonDeclHandle.h"
 
+#include <atomic>
 #include <pythonrun.h>
 
 #include <set>
@@ -91,8 +92,11 @@ public:
     //! Creates the Python program of a Qore Program that loads the module; does not own the QoreProgram reference
     /** @param xsink errors are raised here, and the program is then invalid; if nullptr, they are printed (the API
         that copies the external data of a Program has no ExceptionSink)
+        @param use_main if true, the program uses the main interpreter of the process if no other live program has
+        claimed it, otherwise it gets a subinterpreter of its own; the caller checks if the Program may use the main
+        interpreter (see mayUseMainInterpreter())
     */
-    DLLLOCAL QorePythonProgram(QoreProgram* qpgm, QoreNamespace* pyns, ExceptionSink* xsink);
+    DLLLOCAL QorePythonProgram(QoreProgram* qpgm, QoreNamespace* pyns, ExceptionSink* xsink, bool use_main = false);
 
     //! New Qore Python context; does not own the QoreProgram reference
     /** @param xsink errors are raised here, and the program is then invalid; if nullptr, they are printed
@@ -352,6 +356,39 @@ public:
     DLLLOCAL bool sharesInterpreter(const QorePythonProgram* other) const {
         return other && interpreter && interpreter == other->interpreter;
     }
+
+    //! Returns true if the program has claimed the main interpreter (does not require the GIL)
+    DLLLOCAL bool usesMainInterpreter() const {
+        return claimed_main;
+    }
+
+    //! Returns true if the use of the main interpreter was asked for and the Program is allowed to use it
+    /** The use of the main interpreter is asked for with the environment variable \c QORE_PYTHON_MAIN_INTERPRETER.
+        It is not allowed if Python hosts the process (the interpreter is the host's), if the Program is restricted
+        with \c PO_NO_UNCONTROLLED_APIS or has a sandbox manager, or if a sandbox governs the running code: the state
+        of the main interpreter outlives the Program and is used by the next one
+    */
+    DLLLOCAL static bool mayUseMainInterpreter(QoreProgram* pgm);
+
+    //! Returns true if a program has used the main interpreter in this process
+    DLLLOCAL static bool wasMainInterpreterUsed() {
+        return main_program_used;
+    }
+
+    //! Returns true if the thread state was made for the program that uses the main interpreter
+    /** Such a state is deleted with the program, although the interpreter remains; called with the GIL
+    */
+    DLLLOCAL static bool isMainProgramState(PyThreadState* state);
+
+    //! runs the atexit functions of the main interpreter if a program has used it
+    /** Called when the module is deleted, when no Program uses Python any more
+    */
+    DLLLOCAL static void runMainExitFunctions();
+
+    //! Returns true if the program has claimed the main interpreter and its Program got a sandbox manager since then
+    /** Such a program is refused (fail closed): see mayUseMainInterpreter()
+    */
+    DLLLOCAL bool isMainInterpreterRefused() const;
 
     //! Returns true if the program is being or has been destroyed (does not require GIL)
     DLLLOCAL bool isDestroyed() const {
@@ -729,6 +766,37 @@ protected:
     //! if we should destroy the interpreter state
     bool owns_interpreter = false;
 
+    //! true if the program has claimed the main interpreter, which it does not own (see main_program)
+    bool claimed_main = false;
+
+    //! true once the main interpreter is prepared: the program has a registered thread state in it
+    bool main_prepared = false;
+
+    //! true if the constructor could not create or prepare the interpreter; the program is then invalid
+    bool init_failed = false;
+
+    //! the \c __main__ module of the main interpreter that the program's module replaces while it uses it
+    QorePythonReferenceHolder saved_main_module;
+
+    //! the names of the modules that the program itself added to sys.modules in the main interpreter
+    strset_t main_module_names;
+
+    //! the live program that uses the main interpreter for a Qore Program, if any; protected by py_thr_lck
+    /** At most one: programs in one interpreter would share all their Python state, including sys.modules with the
+        modules made for the Qore namespaces of one of them, and the Python objects of Qore objects.  The global
+        program (qore_python_pgm), which is also a program of the main interpreter, is not a claimant
+    */
+    DLLLOCAL static QorePythonProgram* main_program;
+
+    //! true once a program has claimed the main interpreter: the libraries that it loaded stay loaded there
+    DLLLOCAL static std::atomic<bool> main_program_used;
+
+    //! the ID of the last thread state created in the main interpreter before main_program claimed it
+    /** A thread that Python created earlier (ex: by the code of a Program that has been deleted) does not belong to
+        main_program; protected by py_thr_lck
+    */
+    DLLLOCAL static uint64_t main_program_first_state;
+
     //! maps types to classes
     typedef std::map<PyTypeObject*, QorePythonClass*> clmap_t;
     clmap_t clmap;
@@ -869,6 +937,32 @@ protected:
         interpreter
     */
     DLLLOCAL PyObject* getOriginalPythonException(ExceptionSink& xsink);
+
+    //! Creates the __main__ module, imports the builtins into Qore and qoreloader into the interpreter
+    /** Called with the thread state of the interpreter attached when the program is created
+
+        @return 0 for OK, -1 with a Qore exception in \a xsink
+    */
+    DLLLOCAL int initModules(ExceptionSink* xsink);
+
+    //! Claims the main interpreter if no other program uses it; does not require the GIL
+    /** @return true if the program has the main interpreter now, false if another program uses it
+    */
+    DLLLOCAL bool claimMainInterpreter();
+
+    //! Prepares the main interpreter, claimed with claimMainInterpreter(), for the program
+    /** @return 0 for OK, -1 with a Qore exception in \a xsink
+    */
+    DLLLOCAL int initMainInterpreter(ExceptionSink* xsink);
+
+    //! Removes what belongs to the program from the main interpreter; called with the program's context
+    DLLLOCAL void cleanMainInterpreter();
+
+    //! Gives up the main interpreter
+    DLLLOCAL void unclaimMainInterpreter();
+
+    //! Deletes the idle thread states of the program and gives up the main interpreter
+    DLLLOCAL void releaseMainInterpreter();
 
     DLLLOCAL int importQoreNamespaceToPython(PyObject* mod, const QoreNamespace& ns);
 

@@ -382,6 +382,84 @@ GIL that the thread held.  An isolated sub-interpreter of Python 3.12 has its ow
 a waiter of `QorePythonGilWait` (`qore_python_uses_shared_gil()`).  Tests: the sub-interpreter scenarios of
 `test/standalone-loader.py` (`child-sub-first`, `child-own-gil`, `child-reimport`).
 
+### Programs in the Main Interpreter
+
+**Why.**  Python 3.13 and later run the init function of an extension with single-phase initialization in the main
+interpreter first, also when a subinterpreter imports it (`import_run_extension()` in CPython's `Python/import.c`).
+The init functions of pandas, SciPy, scikit-learn, XGBoost's dependencies and TensorFlow import numpy, which then runs
+in the main interpreter; numpy's `_multiarray_umath` is loaded once per process, and the subinterpreter has it already
+("cannot load module more than once per process").  PyTorch fails in the same way in its own `torch._C`, whose init
+function runs again.  A plain CPython legacy subinterpreter without Qore fails identically, so no configuration of the
+subinterpreter helps: such libraries need their importing code to run in the main interpreter.
+
+**Selection.**  `QORE_PYTHON_MAIN_INTERPRETER` is read in `python_ensure_program()` (`mayUseMainInterpreter()`), the
+one place where a Program that loads the module (`%requires`, `%module-cmd`, the jni module's import) gets its Python
+program.  A module command cannot select it: the command loads the module first, whose namespace initialization
+creates the interpreter and imports the `builtins` classes and functions from it into the Program, and the methods of
+those classes hold objects of that interpreter, so the interpreter cannot be exchanged afterwards.  Child Programs
+(`copy()`) and `PythonProgram` objects never get it.
+
+**One program at a time.**  `claimMainInterpreter()` sets `main_program` (under `py_thr_lck`) if there is none; a
+Program that does not get it has a subinterpreter.  Two programs in one interpreter would share `sys.modules` with the
+modules made for the Qore namespaces of one of them, and the Python objects of Qore objects (`proxy_map` is keyed by
+interpreter), whose types one of them clears when it is deleted; and the program of a thread that Python creates
+could not be told from its interpreter.  The global program (`qore_python_pgm`) is also a program of the main
+interpreter; `getThreadContext()` gives the threads that Python created since the claim (`PyThreadState_GetID()`,
+which increases in an interpreter) to `main_program`, and older ones, which code of a deleted Program started, to the
+global program.
+
+**Other interpreters.**  A library with single-phase initialization that is loaded in the main interpreter is
+initialized there again when a subinterpreter imports it, which overwrites the static data that the first copy uses:
+PyTorch crashed in this way when the jni module listed the same package in two Programs.  When the variable is set, or
+once a program has claimed the main interpreter, subinterpreters are created with `check_multi_interp_extensions`, and
+CPython refuses the import with `ImportError` before the init function runs again.  Python 3.11 has no such check.
+
+**Restrictions.**  The state of the main interpreter outlives the Program and is used by the next one, so a Program
+with a sandbox manager or `PO_NO_UNCONTROLLED_APIS`, and code that a sandbox governs, never get it.  A sandbox manager
+can be set after the interpreter was selected: `setContext()` then refuses the calls from Qore
+(`isMainInterpreterRefused()`, `PYTHON-ERROR`), while references can still be released.  If Python hosts the process
+(`qore_python_is_host()`), the main interpreter is the host's.
+
+**Preparation** (`initMainInterpreter()`).  `threading` is imported with the main thread state, as Python 3.12 and
+earlier take the thread state that imports it as the one of the main thread, which must not be a state of the program.
+The program has its own thread states, created by `setContext()` as for every other thread, and its own `__main__`
+module; the original one is put back at the end.  Python's recursion limit is not changed: the limit computed for
+subinterpreters is lower than Python's default for an 8 MB stack, and importing the API of TensorFlow exceeds it.
+
+**End** (`deleteIntern()`).  The interpreter is not ended (`owns_interpreter` is false).  `cleanMainInterpreter()`
+flushes the output streams and removes the modules made for Qore and Java namespaces from `sys.modules`; after the
+program's `__main__` is released, a garbage collection releases the objects in reference cycles with the Qore objects
+that they hold while the Program is valid; `releaseMainInterpreter()` deletes the program's idle thread states (never
+those of threads that Python created), forgets the Python objects of Qore objects (`forgetProxies()`), whose types
+belonged to the program, and gives up the claim.  `atexit` callbacks do not run then and threads are not joined: the
+modules of libraries stay loaded for the next program, as they cannot be loaded again, and need both.
+
+**Exit functions.**  The module does not finalize Python when it is deleted (see `QORE_ALLOW_PYTHON_SHUTDOWN` in
+`python-module.cpp`) and keeps the GIL.  If a program used the main interpreter, its `atexit` functions run first
+(`runMainExitFunctions()`), as libraries depend on them: h5py, which TensorFlow loads, removes in one the converters
+that HDF5's own C exit handler would otherwise call.  They wait for the GIL, forever if another thread deleted the
+module, as in a JVM, whose shutdown hook does it.  C++ static objects can need the GIL as well (PyTorch's generators
+release Python objects), and no exit function removes them, so `python_module_delete()` releases the GIL at its end if
+it runs in another thread than the one that initialized Python.
+
+**Thread states.**  A thread that has used the program can have the program's state bound to it for the GIL state API
+when another thread deletes the program.  As the interpreter remains, the check for stale states cannot recognize it,
+so `qore_python_release_context()` binds the thread's idle state instead (`isMainProgramState()`), as it does for the
+states of other interpreters.
+
+**Failures.**  No C++ exception leaves the constructor once an interpreter is claimed or created, as the destructor
+would not run and `main_program` would refer to the freed object.  A program whose creation failed (`init_failed`) is
+invalid for its users; its deletion makes it valid again for itself, so that its objects are released with the GIL.
+
+**Known limitation.**  `PyThreadState_SetAsyncExc()` finds a state by the ID of its thread and takes the newest one.  A
+thread that uses the main interpreter has two states there, the program's and its idle state, so the KeyboardInterrupt
+that `deleteIntern()` sends to other threads can go to the idle state, where it has no effect.  The deletion then waits
+until their Python code returns.  The deletion of a Qore Program waits for its threads before that in any case, and the
+interrupts of a sandbox manager are not affected, as a Program with one does not use the main interpreter.
+
+Test: `test/python-main-interpreter.qtest`, with small extension modules that reproduce the failure
+(`test/python-main-interpreter.c`).
+
 ## Qore Classes for Python Classes
 
 `getNamespaceForClass()` resolves an automatically imported type's `__module__` before using the import context.
