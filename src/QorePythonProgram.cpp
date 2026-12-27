@@ -3396,7 +3396,7 @@ void QorePythonProgram::importQoreNamespaceToPython(const QoreNamespace& ns, con
         }
         mod = new_mod.release();
     }
-    printd(5, "QorePythonProgram::importQoreNamespaceToPython() %s => %p ('%s': %s) mr: %d\n", py_mod_path.c_str(),
+    printd(5, "QorePythonProgram::importQoreNamespaceToPython() %s => %p ('%s': %s) mr: %zd\n", py_mod_path.c_str(),
         *mod, Py_TYPE(*mod)->tp_name, ns.getName(), Py_REFCNT(*mod));
     assert(mod);
     importQoreToPython(*mod, ns, strpath.back().c_str());
@@ -7172,7 +7172,7 @@ int QorePythonProgram::importModule(ExceptionSink* xsink, PyObject* mod, const c
                     return -1;
                 }
             }
-            printd(5, "QorePythonProgram::importModule() '%s' mod: %p (%d) pkg: %d imported __all__: %d\n", module,
+            printd(5, "QorePythonProgram::importModule() '%s' mod: %p (%d) pkg: %d imported __all__: %zd\n", module,
                 mod, filter, is_package, len);
             return 0;
         }
@@ -7199,7 +7199,7 @@ int QorePythonProgram::importModule(ExceptionSink* xsink, PyObject* mod, const c
                 return -1;
             }
         }
-        printd(5, "QorePythonProgram::importModule() '%s' mod: %p (%d) pkg: %d imported dir: %d\n", module, mod,
+        printd(5, "QorePythonProgram::importModule() '%s' mod: %p (%d) pkg: %d imported dir: %zd\n", module, mod,
             filter, is_package, len);
         return 0;
     }
