@@ -34,6 +34,10 @@ cmake .. -DCMAKE_BUILD_TYPE=debug -DCMAKE_INSTALL_PREFIX=${INSTALL_PREFIX}
 make -j${MAKE_JOBS}
 make check-python-first-use
 make install
+
+# Verify Doxygen input validation (qore#9304)
+python3 -I "${MODULE_SRC_DIR}/test/test_check_dox_inputs.py" -v
+
 ln -s python*.qmod qoreloader.so
 # issue #4398: test the qoreloader.so module
 python3 -c "import qoreloader;from qore.__root__.Qore.Thread import Counter;c = Counter();c.waitForZero()"
