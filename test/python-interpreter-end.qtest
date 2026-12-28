@@ -20,6 +20,9 @@ class PythonInterpreterEndTest inherits QUnit::Test {
         #! the longest time to finalize an interpreter
         const MaxEnd = 30s;
 
+        #! why a test case with a process pool is skipped with free-threading
+        const NoPool = "a process pool needs a daemon thread, and daemon threads are disabled with free-threading";
+
         #! Python code: a context that starts the processes of a pool with the version of Python that the module uses
         /** the "python3" of the system, which is used otherwise, can be another version
         */
@@ -421,6 +424,9 @@ def start():
     /** A process pool also has a daemon thread that feeds its queue; the callback ends it too
     */
     processPoolManagerNotNamed() {
+        if (Python::FreeThreading) {
+            testSkip(NoPool);
+        }
         TmpDir tmp("python-warn-process-pool-");
         string record = tmp.path + DirSep + "record";
         PythonProgram p(recordingSource(record) + PoolContext + "
@@ -455,6 +461,9 @@ def start():
         queue of the pool, and the processes continued to run also after the end of the Qore process
     */
     processPoolEnds() {
+        if (Python::FreeThreading) {
+            testSkip(NoPool);
+        }
         TmpDir tmp("python-process-pool-ends-");
         string record = tmp.path + DirSep + "record";
         PythonProgram p(recordingSource(record) + PoolContext + "
