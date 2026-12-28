@@ -1051,6 +1051,8 @@ int QorePythonProgram::staticInit() {
     return 0;
 }
 
+static void qore_python_write_thread_check_error();
+
 #if !defined(Py_GIL_DISABLED) && PY_VERSION_HEX < 0x030E0000
 bool QorePythonProgram::hasThreadsNotJoinedAtEnd(PyThreadState* finalizing) {
     // the identifiers of the threads with a state in the interpreter, collected without running Python code, which
@@ -1094,6 +1096,41 @@ bool QorePythonProgram::hasThreadsNotJoinedAtEnd(PyThreadState* finalizing) {
         PyErr_Clear();
     }
     return rv;
+}
+
+void QorePythonProgram::runThreadingExitCallbacks() {
+    assert(!PyErr_Occurred());
+    QorePythonReferenceHolder name(PyUnicode_FromString("threading"));
+    QorePythonReferenceHolder threading(name ? PyImport_GetModule(*name) : nullptr);
+    if (!threading) {
+        // threading was not imported: there are no callbacks
+        if (PyErr_Occurred()) {
+            qore_python_write_thread_check_error();
+        }
+        return;
+    }
+    QorePythonReferenceHolder callbacks(PyObject_GetAttrString(*threading, "_threading_atexits"));
+    // as in threading._shutdown(): no callback can be registered from now on
+    if (!callbacks || PyObject_SetAttrString(*threading, "_SHUTTING_DOWN", Py_True)) {
+        qore_python_write_thread_check_error();
+        return;
+    }
+    while (true) {
+        // each callback is removed before it is called, so that threading._shutdown() does not call it again
+        Py_ssize_t size = PyObject_Size(*callbacks);
+        QorePythonReferenceHolder callback(size > 0 ? PyObject_CallMethod(*callbacks, "pop", nullptr) : nullptr);
+        if (!callback) {
+            if (PyErr_Occurred()) {
+                qore_python_write_thread_check_error();
+            }
+            return;
+        }
+        QorePythonReferenceHolder rv(PyObject_CallObject(*callback, nullptr));
+        if (!rv) {
+            // the other callbacks are called too
+            qore_python_write_thread_check_error();
+        }
+    }
 }
 #endif
 
@@ -1915,7 +1952,11 @@ void QorePythonProgram::deleteIntern(ExceptionSink* xsink) {
                 // have ended (Python 3.14 makes such threads exit when they next try to take the GIL); such a thread
                 // (a daemon thread, or a thread started with the _thread module) cannot be waited for, so the
                 // interpreter is left in memory, with the threads running its code, and is never finalized
-                if (!leave) {
+                if (!leave && hasThreadsNotJoinedAtEnd(sub_tstate)) {
+                    // an open concurrent.futures process pool has such a thread (the daemon thread that feeds its
+                    // queue), which the callback of the pool ends, with the processes of the pool; without the
+                    // callbacks, which are otherwise called by Py_EndInterpreter(), the processes would never end
+                    runThreadingExitCallbacks();
                     leave = hasThreadsNotJoinedAtEnd(sub_tstate);
                 }
 #endif

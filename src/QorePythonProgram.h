@@ -1263,6 +1263,13 @@ protected:
     /** @param finalizing the current thread state, with which the interpreter would be finalized
     */
     DLLLOCAL static bool hasThreadsNotJoinedAtEnd(PyThreadState* finalizing);
+
+    //! calls the callbacks that modules registered with threading for the end of the interpreter, the last one first
+    /** Call with the GIL held and no Python exception pending when the interpreter ends.  concurrent.futures shuts its
+        pools down with them; Python calls them from threading._shutdown(), which is not called for an interpreter
+        that is left in memory.  An exception of a callback is written as an unraisable exception.
+    */
+    DLLLOCAL static void runThreadingExitCallbacks();
 #endif
 
     //! warns of the threads that Py_EndInterpreter() will wait for, if any

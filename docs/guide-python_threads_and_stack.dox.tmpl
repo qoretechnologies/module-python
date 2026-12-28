@@ -100,6 +100,16 @@ RuntimeWarning: the deletion of the Python program waits for 1 thread that is no
     cannot be issued (ex: the warning filters turn it into an exception), the error is written as an unraisable
     exception (\c sys.unraisablehook) and the deletion continues.
 
+    @subsection python_threads_exit_callbacks Callbacks for the End of the Interpreter and Process Pools
+
+    Deleting a %Python program also calls the callbacks that %Python modules registered with \c threading for the end of
+    the interpreter; \c concurrent.futures shuts its pools down with them.  The deletion waits until they return, and
+    until the work given to an open \c concurrent.futures.ProcessPoolExecutor is done.  A callback or work of a pool that
+    never returns therefore delays the deletion of the program, and the end of the process, forever, as in %Python
+    itself.  With %Python 3.13 and earlier, these callbacks were skipped before if a daemon thread was still running, as
+    it is for an open process pool.  Call \c shutdown(cancel_futures=True) on the pool before the program is deleted to
+    drop work that has not started.
+
     @subsection python_threads_shared_gil The Shared GIL with Python 3.11 and 3.12
 
     With %Python 3.11 and 3.12, the interpreters of the module share one GIL, but %Python asks only the interpreter
