@@ -1225,10 +1225,9 @@ static void python_module_ns_init(QoreNamespace* rns, QoreNamespace* qns, Except
 
 #ifndef Py_GIL_DISABLED
 #if PY_VERSION_HEX < 0x030C0000
-    // In Python 3.12+, PyGILState_Check() behavior changed - it returns 1 even after
-    // releasing the GIL because PyEval_ReleaseThread doesn't clear the TSS.
-    // In Python 3.13+, sub-interpreters also affect this behavior.
-    assert(!python_initialized || !PyGILState_Check());
+    // PyGILState_Check() cannot be used: with Python 3.11, it returns 1 in every thread while another thread creates an
+    // interpreter (see _QORE_PYTHON_REENABLE_GIL_CHECK)
+    assert(!python_initialized || !_qore_PyCeval_GetGilLockedStatus());
 #endif
     // haveGil() uses our own tracking which should be accurate
     assert(!python_initialized || !QorePythonProgram::haveGil());
