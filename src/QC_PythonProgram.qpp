@@ -467,6 +467,28 @@ static bool PythonProgram::isFreeThreading() {
 #endif
 }
 
+//! Returns @ref True if the %Python program of the current Program uses the main interpreter of the process
+/** @par Example:
+    @code{.py}
+if (!PythonProgram::isMainInterpreter()) {
+    throw "CONFIG-ERROR", "set QORE_PYTHON_MAIN_INTERPRETER=1 to use pandas";
+}
+    @endcode
+
+    @return @ref True if the %Python program of the current %Qore Program (the one that the \c python module commands
+    and imports use) uses the main interpreter of the process, @ref False if it has a subinterpreter of its own; see
+    @ref python_main_interpreter
+
+    @throw PYTHON-ERROR there is no Python program context in the current Program (code that a sandbox governs and
+    that has no Python program of its own)
+
+    @since python 1.3
+*/
+static bool PythonProgram::isMainInterpreter() {
+    QorePythonProgram* pypgm = QorePythonProgram::getContextOrRaise(xsink);
+    return pypgm && pypgm->usesMainInterpreter();
+}
+
 //! Sets the "save object" callback for %Qore objects created from Python code in the root %Qore Program context
 /** @par Example:
     @code{.py}

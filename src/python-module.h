@@ -79,6 +79,8 @@ DLLLOCAL extern QorePythonClass* QC_PYTHONBASEOBJECT;
 DLLLOCAL extern qore_classid_t CID_PYTHONBASEOBJECT;
 
 DLLLOCAL extern bool python_shutdown;
+//! returns true if Python hosts the process: the module did not initialize the Python library
+DLLLOCAL bool qore_python_is_host();
 //! true while a Python process that hosts Qore exits (see qoreloader_atexit()): the threads that use Python programs
 //! are not cancelled or waited for, as Python abandons daemon threads
 DLLLOCAL extern bool qore_python_exiting;
@@ -297,6 +299,30 @@ DLLLOCAL void qore_python_release_context();
 //! deletes the idle thread state of the thread (see qore_python_release_context()); called when the thread ends,
 //! without the GIL
 DLLLOCAL void qore_python_delete_idle_thread_state();
+
+#if PY_VERSION_HEX >= 0x030C0000
+//! holds the GIL with the idle state of the thread, if the thread does not hold it already with any state
+class QorePythonIdleGilHelper {
+public:
+    DLLLOCAL QorePythonIdleGilHelper();
+
+    DLLLOCAL ~QorePythonIdleGilHelper();
+
+    //! false if the GIL could not be taken, as there is no memory for the idle state
+    DLLLOCAL operator bool() const {
+        return held;
+    }
+
+    QorePythonIdleGilHelper(const QorePythonIdleGilHelper&) = delete;
+    QorePythonIdleGilHelper& operator=(const QorePythonIdleGilHelper&) = delete;
+
+private:
+    //! the thread holds the GIL
+    bool held = true;
+    //! this object took the GIL
+    bool taken = false;
+};
+#endif
 #endif
 
 class QorePythonGilHelper {
@@ -675,10 +701,12 @@ public:
 #if PY_VERSION_HEX >= 0x030D0000
             // Python 3.13+: PyGILState_Ensure/Release for cleanup, unless the bound state is attached
             if (Py_IsInitialized()) {
-                // the thread runs with its bound state attached (it holds the GIL or, in free-threaded builds, is
-                // attached): PyGILState_Ensure() would only count the use of the state
-                PyThreadState* attached = PyThreadState_GetUnchecked();
-                if (attached && attached == PyGILState_GetThisThreadState()) {
+                // the thread runs with a state attached (it holds the GIL or, in free-threaded builds, is attached), which
+                // is all that is needed.  The state can be another one than the state bound to the thread: in
+                // free-threaded builds, attaching the main thread state, which is bound to another thread, does not
+                // bind it; PyGILState_Ensure() would then attach the bound state, or a new one, in addition, which
+                // ends the process ("_PyThreadState_Attach: non-NULL old thread state")
+                if (PyThreadState_GetUnchecked()) {
                     py_deref();
                     obj = nullptr;
                     return;

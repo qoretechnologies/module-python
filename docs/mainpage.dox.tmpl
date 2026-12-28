@@ -23,6 +23,9 @@
     |!Class|!Description
     |@ref Python::PythonProgram "PythonProgram"|Allows %Python code to be embedded and executed in %Qore
 
+    %Python libraries that do not work in subinterpreters, such as TensorFlow, PyTorch and pandas, need the environment
+    variable \c QORE_PYTHON_MAIN_INTERPRETER; see @ref python_main_interpreter.
+
     @section python_restrictions Restrictions and Sandboxing
 
     %Python code is not subject to the restrictions of %Qore @ref Qore::Program "Program" objects (parse options such

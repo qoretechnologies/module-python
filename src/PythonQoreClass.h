@@ -60,11 +60,19 @@ public:
     */
     DLLLOCAL void release();
 
-    //! Clear method objects from the type dictionary
-    /** This removes all method objects from py_type->tp_dict.
+    //! Clear method objects from the type dictionary and end the use of the type
+    /** This removes all method objects from py_type->tp_dict; from then on, using the Qore class through the type
+        raises an exception.
         Must be called with the correct interpreter's thread state active.
     */
     DLLLOCAL void clearMethods();
+
+    //! records that the Qore object of the Python object no longer references the Python object
+    /** Called when the program releases its references to Python objects: Python's cycle collector must not count the
+        reference anymore (see py_traverse()), as the object can live on if the interpreter is not ended.  Does nothing
+        for an object of another type
+    */
+    DLLLOCAL static void clearSelfReference(PyObject* obj);
 
     DLLLOCAL PyTypeObject* getPythonType() {
         return py_type;
@@ -80,6 +88,12 @@ public:
         Python object (identity)
     */
     DLLLOCAL static PyObject* findProxy(QoreObject* obj);
+
+    //! Forgets the Python objects of the Qore objects in the interpreter, which exist as long as they are referenced
+    /** Called when a program gives up an interpreter that is not deleted: the next program creates its own Python
+        objects, as the Python types of these are the ones of the program that gives up the interpreter
+    */
+    DLLLOCAL static void forgetProxies(PyInterpreterState* interp);
 
     //! returns a new base type of the Python types of Qore classes for the current interpreter (see
     //! QorePythonInterpreterTypes)

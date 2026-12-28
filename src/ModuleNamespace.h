@@ -24,6 +24,9 @@
 #define _QORE_PYTHON_MODULENAMESPACE_H
 
 #include "QorePythonProgram.h"
+#include "QorePythonDeclHandle.h"
+
+#include <memory>
 
 //! returns a new type of the modules of namespaces for the current interpreter (see QorePythonInterpreterTypes)
 DLLLOCAL PyObject* ModuleNamespace_CreateType();
@@ -33,7 +36,10 @@ DLLLOCAL bool ModuleNamespace_Check(PyObject* obj);
 DLLLOCAL PyObject* ModuleNamespace_New(const char* name, const QoreNamespace* ns);
 
 struct ModuleNamespace {
-    QoreNamespace* ns;
+    //! the handle of the namespace, owned by the module; nullptr if the module was not made by ModuleNamespace_New()
+    /** The module can be used after the Program of the namespace has been deleted (ex: if another module holds it)
+    */
+    std::shared_ptr<QorePythonDeclHandle>* handle;
 };
 
 #endif

@@ -502,6 +502,21 @@ DLLLOCAL static inline void _qore_rebind_thread_before_interpreter_end(PyInterpr
     PyThread_tss_set(&_PyRuntime.gilstate.autoTSSkey, (void*)own);
 }
 
+//! locks the lists of the interpreters and of their thread states
+class QorePythonThreadListLockHelper {
+public:
+    DLLLOCAL QorePythonThreadListLockHelper() {
+        PyThread_acquire_lock(_PyRuntime.interpreters.mutex, WAIT_LOCK);
+    }
+
+    DLLLOCAL ~QorePythonThreadListLockHelper() {
+        PyThread_release_lock(_PyRuntime.interpreters.mutex);
+    }
+
+    QorePythonThreadListLockHelper(const QorePythonThreadListLockHelper&) = delete;
+    QorePythonThreadListLockHelper& operator=(const QorePythonThreadListLockHelper&) = delete;
+};
+
 // Set this thread's state - update both our tracking and Python's TSS
 DLLLOCAL static inline void _qore_PyGILState_SetThisThreadState(PyThreadState* state) {
     _qore_tss_tstate = state;
