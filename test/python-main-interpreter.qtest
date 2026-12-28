@@ -878,5 +878,9 @@ auto sub give(string e) { return PythonProgram::evalExpression(e); }
         # Python deletes thread states in the child that the module knows
         assertEq("status: 15\n", backquote(sprintf("%s=1 qore %s 2>&1", EnvVar,
             get_script_dir() + "python-main-interpreter-fork.q")));
+
+        # ... also while other threads call Python
+        assertEq("{7: 20}\n", backquote(sprintf("%s=1 qore %s 2>&1", EnvVar,
+            get_script_dir() + "python-main-interpreter-fork-busy.q")));
     }
 }

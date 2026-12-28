@@ -17,8 +17,10 @@ The module supports multiple Python versions with different internal behaviors:
   3.16 use it as well (tested with 3.15.1 and 3.16.0a1, GIL and free-threaded builds)
 
 CI builds and tests the module with the Python of each `qore-test-base` image and, in the `test-ubuntu-python*` jobs,
-with CPython 3.11 (the minimum), 3.15, 3.15 free-threaded and 3.16, built from the python.org source releases pinned
-(version and SHA-256) in `.gitlab-ci.yml` (`test/docker_test/install-cpython.sh`).  A new Python version that changes
+with CPython 3.11 (the minimum), 3.12 and 3.13 (one after the other in one job,
+`test/docker_test/test-ubuntu-python-versions.sh`), 3.15, 3.15 free-threaded and 3.16, built from the python.org
+source releases pinned (version and SHA-256) in `test/docker_test/module-tests.yml`
+(`test/docker_test/install-cpython.sh`).  A new Python version that changes
 the internals the module uses gives a CMake warning and a build without the affected feature (see the fork GIL check
 and `QORE_PYTHON_HAVE_TSTATE_BOUND_GILSTATE`); these jobs fail on any CMake warning.
 
