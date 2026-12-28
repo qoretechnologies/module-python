@@ -66,6 +66,12 @@
     - importing a %Python package now also imports the submodules that it names in \c __all__ but does not load itself,
       such as those of \c xml; see @ref python_importguide
       (<a href="https://github.com/qoretechnologies/qore/issues/10382">issue 10382</a>)
+    - the processes of a \c concurrent.futures.ProcessPoolExecutor that %Python code leaves open end when the
+      @ref Python::PythonProgram "PythonProgram" is deleted or the process ends; with %Python 3.13 and earlier they
+      continued to run after the end of the %Qore process.  The deletion waits until the work given to the pool is done,
+      as %Python does at its end; call \c shutdown(cancel_futures=True) on the pool before to drop work that has not
+      started
+      (<a href="https://github.com/qoretechnologies/qore/issues/10393">issue 10393</a>)
     - fixed a rare crash when a thread called %Python while another thread that had used the same %Python interpreter
       ended
     - fixed a crash when the %Python code of more than one %Program in a process imported Java classes (for example

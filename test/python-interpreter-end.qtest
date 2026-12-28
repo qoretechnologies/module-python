@@ -19,6 +19,22 @@ class PythonInterpreterEndTest inherits QUnit::Test {
     private {
         #! the longest time to finalize an interpreter
         const MaxEnd = 30s;
+
+        #! Python code: a context that starts the processes of a pool with the version of Python that the module uses
+        /** the "python3" of the system, which is used otherwise, can be another version
+        */
+        const PoolContext = "
+import multiprocessing
+import os
+import sys
+
+def context():
+    ctx = multiprocessing.get_context('spawn')
+    exe = os.path.join(sys.base_exec_prefix, 'bin', 'python%d.%d' % sys.version_info[:2])
+    if os.path.exists(exe):
+        ctx.set_executable(exe)
+    return ctx
+";
     }
 
     constructor() : Test("PythonInterpreterEndTest", "1.0", \ARGV) {
@@ -34,6 +50,9 @@ class PythonInterpreterEndTest inherits QUnit::Test {
         addTestCase("a warnings filter that ignores the warning silences it", \warningIgnoredByFilter());
         addTestCase("a busy thread pool worker is not named", \busyPoolWorkerNotNamed());
         addTestCase("the manager thread of a process pool is not named", \processPoolManagerNotNamed());
+        addTestCase("the processes of an open process pool end with the interpreter", \processPoolEnds());
+        addTestCase("a callback for the end of the interpreter ends a daemon thread", \callbackEndsDaemonThread());
+        addTestCase("each callback is called if one fails", \callbackFails());
         set_return_value(main());
     }
 
@@ -399,19 +418,12 @@ def start():
 
     #! the manager thread of a ProcessPoolExecutor is not named, as the callback of concurrent.futures.process stops
     #! it and joins it before the deletion waits for the threads
-    /** A process pool also has a daemon thread that feeds its queue.  With Python 3.13 and earlier (with the GIL) the
-        interpreter is left in memory because of that thread (see daemonThreadAtEnd()): its threads are neither checked
-        nor waited for, and the processes of the pool would outlive the test, so no pool is started there.
+    /** A process pool also has a daemon thread that feeds its queue; the callback ends it too
     */
     processPoolManagerNotNamed() {
-        list<softint> version = (Python::PythonVersion =~ x/^([0-9]+)\.([0-9]+)/);
-        if (!Python::FreeThreading && version[0] == 3 && version[1] < 14) {
-            testSkip("the interpreter of a process pool is not finalized with Python " + Python::PythonVersion);
-        }
         TmpDir tmp("python-warn-process-pool-");
         string record = tmp.path + DirSep + "record";
-        PythonProgram p(recordingSource(record) + "
-import multiprocessing
+        PythonProgram p(recordingSource(record) + PoolContext + "
 from concurrent.futures import ProcessPoolExecutor
 
 executor = None
@@ -420,7 +432,7 @@ def start():
     global executor
     try:
         # the worker process is started with spawn, as a forked child cannot use Python
-        executor = ProcessPoolExecutor(max_workers = 1, mp_context = multiprocessing.get_context('spawn'))
+        executor = ProcessPoolExecutor(max_workers = 1, mp_context = context())
         assert executor.submit(abs, -3).result(timeout = 60) == 3
     except Exception as e:
         return '%s: %s' % (type(e).__name__, e)
@@ -436,6 +448,121 @@ def start():
         assertEq(1, info.size(), "the manager thread of the process pool is waited for");
         endInThread(p);
         assertFalse(is_file(record), "the manager thread of a process pool is not named and nothing is reported");
+    }
+
+    #! the processes of a process pool that the code left open end when the interpreter ends (qore#10393)
+    /** With Python 3.13 and earlier the interpreter was left in memory because of the daemon thread that feeds the
+        queue of the pool, and the processes continued to run also after the end of the Qore process
+    */
+    processPoolEnds() {
+        TmpDir tmp("python-process-pool-ends-");
+        string record = tmp.path + DirSep + "record";
+        PythonProgram p(recordingSource(record) + PoolContext + "
+from concurrent.futures import ProcessPoolExecutor
+
+executor = None
+
+def start():
+    global executor
+    try:
+        executor = ProcessPoolExecutor(max_workers = 2, mp_context = context())
+        assert list(executor.map(abs, range(-4, 0))) == [4, 3, 2, 1]
+    except Exception as e:
+        return '%s: %s' % (type(e).__name__, e)
+    return [int(pid) for pid in executor._processes]
+", "process-pool-ends.py");
+        auto info = p.callFunction("start");
+        if (info.typeCode() == NT_STRING) {
+            release_wait_and_skip(p, info);
+            return;
+        }
+        PythonProgram check("
+import os
+
+def running(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+", "process-running.py");
+        assertGt(0, info.size(), "the pool has processes");
+        map assertTrue(check.callFunction("running", $1), "the process runs before the end"), info;
+        endInThread(p);
+        # the callback of the pool has waited for its processes
+        map assertFalse(check.callFunction("running", $1), "the process has ended"), info;
+        assertFalse(is_file(record), "nothing is reported");
+    }
+
+    #! a daemon thread that a callback ends does not keep the interpreter; the callback is called only once
+    callbackEndsDaemonThread() {
+        if (Python::FreeThreading) {
+            testSkip("daemon threads are disabled with free-threading");
+        }
+        TmpDir tmp("python-callback-daemon-");
+        string record = tmp.path + DirSep + "record";
+        PythonProgram p(recordingSource(record) + sprintf("
+import atexit
+
+gate = threading.Event()
+
+def note(msg):
+    with open(%y, 'a') as f:
+        f.write(msg + '\\n')
+
+def work():
+    gate.wait(20)
+    note('worker')
+
+def start():
+    t = threading.Thread(target = work, daemon = True)
+    t.start()
+    def shutdown():
+        note('callback')
+        gate.set()
+        t.join()
+    threading._register_atexit(shutdown)
+    # called only if the interpreter is finalized
+    atexit.register(note, 'finalized')
+", record), "callback-ends-daemon.py");
+        p.callFunction("start");
+        endInThread(p);
+        assertEq("callback\nworker\nfinalized\n", ReadOnlyFile::readTextFile(record), "order of the end");
+    }
+
+    #! the exception of a callback is reported, and the callbacks registered before it are called
+    callbackFails() {
+        list<softint> version = (Python::PythonVersion =~ x/^([0-9]+)\.([0-9]+)/);
+        if (Python::FreeThreading || version[0] > 3 || version[1] > 13) {
+            testSkip("the callbacks are called by Python itself with Python " + Python::PythonVersion);
+        }
+        TmpDir tmp("python-callback-fails-");
+        string record = tmp.path + DirSep + "record";
+        PythonProgram p(recordingSource(record) + sprintf("
+gate = threading.Event()
+
+def note(msg):
+    with open(%y, 'a') as f:
+        f.write(msg + '\\n')
+
+def fail():
+    raise ValueError('callback error')
+
+def start():
+    t = threading.Thread(target = gate.wait, args = (20,), daemon = True)
+    t.start()
+    def first():
+        gate.set()
+        t.join()
+        note('first')
+    threading._register_atexit(first)
+    threading._register_atexit(fail)
+    threading._register_atexit(note, 'last')
+", record), "callback-fails.py");
+        p.callFunction("start");
+        endInThread(p);
+        assertEq(("last", "unraisable ValueError: callback error", "first"),
+            ReadOnlyFile::readTextFile(record).split("\n")[0..2], "the callbacks, the last one first");
     }
 
     #! ends the interpreter and skips the test case
