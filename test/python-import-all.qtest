@@ -1,0 +1,223 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+# A package can list submodules in __all__ that it does not import itself: they are imported with the package, as with
+# "from package import *" in Python (qore#10382)
+
+%prepend-module-path "${SCRIPT_DIR}/../build"
+%requires python
+%requires QUnit
+%requires FsUtil
+%requires Util
+
+%exec-class PythonImportAllTest
+
+class PythonImportAllTest inherits QUnit::Test {
+    private {
+        #! the directory with the Python packages
+        TmpDir tmp("python-import-all-");
+    }
+
+    private:internal {
+        #! the Python packages: relative paths and sources
+        const Sources = {
+            # each module that runs is added to the list qia_log.ran
+            "qia_log.py": "ran = []\n",
+
+            "qia_pkg/__init__.py": "__all__ = ['listed', 'nested', 'VALUE', 'nosuch']\nVALUE = 5\n",
+            "qia_pkg/listed.py": "import qia_log\nqia_log.ran.append(__name__)\n"
+                "class Item:\n    def value(self):\n        return 11\ndef func():\n    return 7\n",
+            "qia_pkg/unlisted.py": "import qia_log\nqia_log.ran.append(__name__)\ndef func():\n    return 8\n",
+            "qia_pkg/nested/__init__.py": "__all__ = ['deep']\n",
+            "qia_pkg/nested/deep.py": "import qia_log\nqia_log.ran.append(__name__)\ndef func():\n    return 9\n",
+
+            # no __all__: nothing is imported
+            "qia_none/__init__.py": "VALUE = 6\n",
+            "qia_none/sub.py": "import qia_log\nqia_log.ran.append(__name__)\n",
+
+            # a module that is not a package
+            "qia_mod.py": "__all__ = ['f', 'sub']\ndef f():\n    return 3\n",
+
+            # submodules whose import fails
+            "qia_fail/__init__.py": "__all__ = ['needs', 'error', 'syntax', 'good']\n",
+            "qia_fail/needs.py": "import qia_no_such_library\n",
+            "qia_fail/error.py": "raise ValueError('cannot be used here')\n",
+            "qia_fail/syntax.py": "def (\n",
+            "qia_fail/good.py": "def func():\n    return 1\n",
+
+            # errors that end the import
+            "qia_interrupt/__init__.py": "__all__ = ['stop']\n",
+            "qia_interrupt/stop.py": "raise KeyboardInterrupt()\n",
+
+            # a name that the package has is not imported, also if there is a submodule with this name
+            "qia_same/__init__.py": "__all__ = ['thing']\ndef thing():\n    return 'function'\n",
+            "qia_same/thing.py": "import qia_log\nqia_log.ran.append(__name__)\n",
+
+            # the package gives its submodules itself when they are first used
+            "qia_lazy/__init__.py": "import importlib, qia_log\n__all__ = ['sub', 'broken', 'plain']\n"
+                "def __getattr__(name):\n    qia_log.ran.append('get ' + name)\n"
+                "    if name == 'sub':\n        return importlib.import_module('qia_lazy.sub')\n"
+                "    if name == 'broken':\n        raise ImportError('broken')\n"
+                "    raise AttributeError(name)\n",
+            "qia_lazy/sub.py": "def func():\n    return 2\n",
+            "qia_lazy/broken.py": "import qia_log\nqia_log.ran.append(__name__)\n",
+            "qia_lazy/plain.py": "def func():\n    return 4\n",
+
+            # packages that import each other
+            "qia_cyc1/__init__.py": "__all__ = ['sub']\ndef func():\n    return 'c1'\n",
+            "qia_cyc1/sub.py": "import qia_cyc2\ndef func():\n    return qia_cyc2.func()\n",
+            "qia_cyc2/__init__.py": "__all__ = ['sub', 'func']\nimport qia_cyc1\ndef func():\n    return 'c2'\n",
+            "qia_cyc2/sub.py": "import qia_cyc1\nimport qia_cyc1.sub\ndef func():\n    return qia_cyc1.func()\n",
+
+            # packages that Python cannot import with "from package import *", as each needs the other's submodule
+            "qia_loop1/__init__.py": "__all__ = ['sub', 'func']\ndef func():\n    return 'l1'\n",
+            "qia_loop1/sub.py": "from qia_loop2 import *\ndef func():\n    return 'sub'\n",
+            "qia_loop2/__init__.py": "__all__ = ['sub']\n",
+            "qia_loop2/sub.py": "from qia_loop1 import *\n",
+
+            # a submodule that shows that it ran
+            "qia_mark/__init__.py": "__all__ = ['sub']\n",
+            "qia_mark/sub.py": "import os\nopen(os.path.dirname(__file__) + '/ran', 'w').close()\n",
+
+            # the package has another name in Python than the one that is imported
+            "qia_alias.py": "import sys, qia_real\nsys.modules[__name__] = qia_real\n",
+            "qia_real/__init__.py": "__all__ = ['sub']\n",
+            "qia_real/sub.py": "def func():\n    return 'real'\n",
+        };
+    }
+
+    constructor() : QUnit::Test("Python packages with submodules in __all__", "1.0", \ARGV) {
+        addTestCase("submodules in __all__", \listedTest());
+        addTestCase("packages without __all__ and modules", \otherTest());
+        addTestCase("submodules that cannot be imported", \failTest());
+        addTestCase("errors that end the import", \interruptTest());
+        addTestCase("names that the package has", \presentTest());
+        addTestCase("packages with __getattr__()", \lazyTest());
+        addTestCase("packages that import each other", \cycleTest());
+        addTestCase("a Program that cannot run Python code", \restrictedTest());
+        addTestCase("a package with another name", \aliasTest());
+        addTestCase("the standard library", \libraryTest());
+        set_return_value(main());
+    }
+
+    globalSetUp() {
+        foreach hash<auto> i in (Sources.pairIterator()) {
+            string path = tmp.path + "/" + i.key;
+            mkdir(dirname(path), 0700, True);
+            File f();
+            f.open2(path, O_CREAT | O_TRUNC | O_WRONLY);
+            f.write(i.value);
+        }
+    }
+
+    #! Returns a new Program that has imported the given Python module
+    private Program import(string module, string code = "") {
+        Program p(PO_NEW_STYLE);
+        p.loadModule("python");
+        p.issueModuleCmd("python", "add-module-path " + tmp.path);
+        p.issueModuleCmd("python", "import " + module);
+        p.parse("auto sub py(string expr) { return PythonProgram::evalExpression(expr); }\n" + code,
+            "import-all");
+        return p;
+    }
+
+    #! Returns the test's modules that ran in the Program
+    private list<auto> ran(Program p) {
+        return p.callFunction("py", "__import__('qia_log').ran");
+    }
+
+    listedTest() {
+        # the classes of the submodule can be used
+        Program p = import("qia_pkg",
+            "int sub item() { return (new Python::qia_pkg::listed::Item()).value(); }\n"
+            "int sub value() { return Python::qia_pkg::VALUE; }\n");
+        assertEq(7, p.callFunction("Python::qia_pkg::listed::func"));
+        assertEq(9, p.callFunction("Python::qia_pkg::nested::deep::func"));
+        assertEq(("qia_pkg.listed", "qia_pkg.nested.deep"), ran(p));
+        assertEq(11, p.callFunction("item"));
+        assertEq(5, p.callFunction("value"));
+        # a wrong name in __all__ is left out
+        assertFalse(p.callFunction("py", "hasattr(__import__('qia_pkg'), 'nosuch')"));
+        # nothing is imported again
+        p.issueModuleCmd("python", "import qia_pkg");
+        assertEq(("qia_pkg.listed", "qia_pkg.nested.deep"), ran(p));
+        # another Program has its own modules
+        assertEq(("qia_pkg.listed", "qia_pkg.nested.deep"), ran(import("qia_pkg")));
+    }
+
+    otherTest() {
+        Program p = import("qia_none", "int sub value() { return Python::qia_none::VALUE; }\n");
+        assertEq((), ran(p));
+        assertEq(6, p.callFunction("value"));
+        assertEq(3, import("qia_mod").callFunction("Python::qia_mod::f"));
+    }
+
+    failTest() {
+        # a package that Python can import can be imported, also if a submodule needs a library that is not installed
+        Program p = import("qia_fail");
+        assertEq(1, p.callFunction("Python::qia_fail::good::func"));
+        assertEq(("good",), p.callFunction("py", "[n for n in ('needs', 'error', 'syntax', 'good') "
+            "if 'qia_fail.' + n in __import__('sys').modules]"));
+        # no exception is left in the interpreter
+        assertEq(3, p.callFunction("py", "1 + 2"));
+    }
+
+    interruptTest() {
+        assertThrows("builtins.KeyboardInterrupt", sub () { import("qia_interrupt"); });
+    }
+
+    presentTest() {
+        Program p = import("qia_same");
+        assertEq("function", p.callFunction("Python::qia_same::thing"));
+        assertEq((), ran(p));
+    }
+
+    lazyTest() {
+        Program p = import("qia_lazy");
+        assertEq(2, p.callFunction("Python::qia_lazy::sub::func"));
+        assertEq(4, p.callFunction("Python::qia_lazy::plain::func"));
+        # the package's own error for a name is respected: the submodule is not imported in another way
+        assertFalse(inlist("qia_lazy.broken", ran(p)));
+        assertTrue(inlist("get broken", ran(p)));
+    }
+
+    cycleTest() {
+        Program p = import("qia_cyc1");
+        assertEq("c1", p.callFunction("py", "__import__('qia_cyc1').func()"));
+        assertEq("c2", p.callFunction("Python::qia_cyc1::sub::func"));
+        p = import("qia_cyc2");
+        assertEq("c2", p.callFunction("Python::qia_cyc2::func"));
+        assertEq("c1", p.callFunction("Python::qia_cyc2::sub::func"));
+
+        p = import("qia_loop1");
+        assertEq("l1", p.callFunction("Python::qia_loop1::func"));
+    }
+
+    #! A Program that cannot run Python code cannot run that of a submodule
+    restrictedTest() {
+        string marker = tmp.path + "/qia_mark/ran";
+        Program issuer(PO_NO_FILESYSTEM | PO_NEW_STYLE);
+        issuer.issueModuleCmd("python", "add-module-path " + tmp.path);
+        assertThrows("PYTHON-PARSE-COMMAND-ERROR", \issuer.parse(),
+            ("%module-cmd(python) import qia_mark\n", "restricted"));
+        assertFalse(is_file(marker));
+        # code without restrictions can run it for such a Program
+        Program target(PO_NO_FILESYSTEM | PO_NEW_STYLE);
+        target.issueModuleCmd("python", "add-module-path " + tmp.path);
+        target.issueModuleCmd("python", "import qia_mark");
+        assertTrue(is_file(marker));
+    }
+
+    aliasTest() {
+        assertEq("real", import("qia_alias").callFunction("Python::qia_alias::sub::func"));
+    }
+
+    libraryTest() {
+        # the package xml imports none of its submodules
+        Program p = import("xml");
+        assertEq((True, True), p.callFunction("py", "['xml.' + n in __import__('sys').modules "
+            "for n in ('dom', 'sax')]"));
+        assertEq(NT_OBJECT, p.callFunction("Python::xml::sax::make_parser").typeCode());
+    }
+}

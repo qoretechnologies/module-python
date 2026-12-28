@@ -63,6 +63,9 @@
     - importing a whole %Python module no longer fails if one of its symbols cannot be converted to %Qore or if a
       module in the package cannot list its symbols, and an import that names a submodule whose own import fails raises
       the exception instead of ignoring it; see @ref python_importguide
+    - importing a %Python package now also imports the submodules that it names in \c __all__ but does not load itself,
+      such as those of \c xml; see @ref python_importguide
+      (<a href="https://github.com/qoretechnologies/qore/issues/10382">issue 10382</a>)
     - fixed a rare crash when a thread called %Python while another thread that had used the same %Python interpreter
       ended
     - fixed a crash when the %Python code of more than one %Program in a process imported Java classes (for example

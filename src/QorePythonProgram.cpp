@@ -7584,6 +7584,62 @@ int QorePythonProgram::import(ExceptionSink* xsink, const char* module, const ch
     return importSymbol(xsink, *value, module, symbol, filter, true);
 }
 
+// returns true if the exception is not about the value that was converted: the code was interrupted, the process is to
+// exit or there is no memory
+static bool qore_python_must_propagate(ExceptionSink& xsink) {
+    if (qore_check_cancel(nullptr, "Python import")) {
+        return true;
+    }
+    QoreValue err(xsink.getExceptionErr());
+    QoreStringValueHelper str(err);
+    for (const char* name : {"PROGRAM-INTERRUPTED", "PYTHON-INTERPRETER-DELETED", "builtins.KeyboardInterrupt",
+        "builtins.SystemExit", "builtins.MemoryError"}) {
+        if (!strcmp(str->c_str(), name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+int QorePythonProgram::importListedSubmodule(ExceptionSink* xsink, PyObject* package, const char* symbol) {
+    {
+        QorePythonReferenceHolder value(PyObject_GetAttrString(package, symbol));
+        if (value) {
+            return 0;
+        }
+        // another error is from the package's own import of the name (ex: the __getattr__() of a package that loads its
+        // submodules when they are first used): the name is left out
+        bool missing = PyErr_ExceptionMatches(PyExc_AttributeError);
+        PyErr_Clear();
+        if (!missing) {
+            return 0;
+        }
+    }
+
+    // the name of the package in Python; the package can be imported under another name
+    QorePythonReferenceHolder package_name(PyObject_GetAttrString(package, "__name__"));
+    if (!package_name || !PyUnicode_Check(*package_name)) {
+        PyErr_Clear();
+        return 0;
+    }
+    QorePythonReferenceHolder name(PyUnicode_FromFormat("%U.%s", *package_name, symbol));
+    QorePythonReferenceHolder submodule(name ? PyImport_Import(*name) : nullptr);
+    if (submodule) {
+        return 0;
+    }
+
+    // there is no such submodule, or its import fails (ex: it needs a library that is not installed): the name is left
+    // out, as Python programs can use the package without it
+    ExceptionSink import_xsink;
+    checkPythonException(&import_xsink);
+    if (qore_python_must_propagate(import_xsink)) {
+        xsink->assimilate(import_xsink);
+        return -1;
+    }
+    import_xsink.clear();
+    return 0;
+}
+
 int QorePythonProgram::importModule(ExceptionSink* xsink, PyObject* mod, const char* module,
     int filter, bool named) {
     PythonModuleContextHelper mch(this, module);
@@ -7644,7 +7700,8 @@ int QorePythonProgram::importModule(ExceptionSink* xsink, PyObject* mod, const c
                     checkPythonException(xsink);
                     return -1;
                 }
-                if (checkImportSymbol(xsink, module, mod, is_package, symbol, filter, true)) {
+                if ((is_package && importListedSubmodule(xsink, mod, symbol))
+                    || checkImportSymbol(xsink, module, mod, is_package, symbol, filter, true)) {
                     return -1;
                 }
             }
@@ -7749,23 +7806,6 @@ int QorePythonProgram::findCreateQoreFunction(PyObject* value, const char* symbo
         return 0;
     }
     return -1;
-}
-
-// returns true if the exception is not about the value that was converted: the code was interrupted, the process is to
-// exit or there is no memory
-static bool qore_python_must_propagate(ExceptionSink& xsink) {
-    if (qore_check_cancel(nullptr, "Python import")) {
-        return true;
-    }
-    QoreValue err(xsink.getExceptionErr());
-    QoreStringValueHelper str(err);
-    for (const char* name : {"PROGRAM-INTERRUPTED", "PYTHON-INTERPRETER-DELETED", "builtins.KeyboardInterrupt",
-        "builtins.SystemExit", "builtins.MemoryError"}) {
-        if (!strcmp(str->c_str(), name)) {
-            return true;
-        }
-    }
-    return false;
 }
 
 int QorePythonProgram::importSymbol(ExceptionSink* xsink, PyObject* value, const char* module,
