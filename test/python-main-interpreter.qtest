@@ -344,6 +344,8 @@ auto sub call2(string f) { return PythonProgram::evalExpression(f)(argv[0], argv
         }
         assertEq((map "integer", xrange(Threads)), (map q.get(), xrange(Threads)));
         assertEq(Threads * 200, p.callFunction("expr", "total"));
+        # the threads can still hold the Program, which has the main interpreter that the next Program needs
+        delete p;
     }
 
     # the thread state of the first Program, which another thread deletes, is not used again
