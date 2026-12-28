@@ -70,7 +70,8 @@
       @ref Python::PythonProgram "PythonProgram" is deleted or the process ends; with %Python 3.13 and earlier they
       continued to run after the end of the %Qore process.  The deletion waits until the work given to the pool is done,
       as %Python does at its end; call \c shutdown(cancel_futures=True) on the pool before to drop work that has not
-      started
+      started.  Work of a pool, or another callback for the end of the interpreter, that never returns now delays the
+      deletion and the end of the process forever, where it was skipped before; see @ref python_threads_exit_callbacks
       (<a href="https://github.com/qoretechnologies/qore/issues/10393">issue 10393</a>)
     - fixed a rare crash when a thread called %Python while another thread that had used the same %Python interpreter
       ended
