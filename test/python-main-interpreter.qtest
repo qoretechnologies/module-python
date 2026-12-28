@@ -46,7 +46,7 @@ auto sub call2(string f) { return PythonProgram::evalExpression(f)(argv[0], argv
         addTestCase("the state of an earlier Program", \earlierProgramTest());
         addTestCase("child Programs and PythonProgram objects", \childTest());
         addTestCase("sandboxed and restricted Programs", \sandboxTest());
-        addTestCase("a sandbox set after the module is loaded", \lateSandboxTest());
+        addTestCase("a Program restricted before or after the module is loaded", \lateRestrictionTest());
         addTestCase("Qore threads", \threadTest());
         addTestCase("a thread that uses two Programs in turn", \threadReuseTest());
         addTestCase("Python threads", \pythonThreadTest());
@@ -54,7 +54,12 @@ auto sub call2(string f) { return PythonProgram::evalExpression(f)(argv[0], argv
         addTestCase("deletion while a Python call runs", \deleteInUseTest());
         addTestCase("Qore objects are released with the Program", \objectTest());
         addTestCase("a Qore object given to two Programs in turn", \sharedObjectTest());
+        addTestCase("objects and classes of a deleted Program", \keptObjectTest());
+        addTestCase("hashdecls, enums, closures and exceptions of a deleted Program", \keptOtherTest());
         addTestCase("Java imports in several Programs", \javaImportTest());
+        addTestCase("Java classes and packages of a deleted Program", \keptJavaTest());
+        addTestCase("the cycle collector and the objects of a deleted Program", \keptObjectCollectorTest());
+        addTestCase("signal handlers of a deleted Program", \signalHandlerTest());
         addTestCase("exceptions", \exceptionTest());
         addTestCase("symbols that cannot be converted", \unusableSymbolTest());
         addTestCase("output is flushed at the end of the process", \flushTest());
@@ -157,7 +162,18 @@ auto sub call2(string f) { return PythonProgram::evalExpression(f)(argv[0], argv
                 "    printf(\"other: %s: %s\\n\", ex.err, ex.desc);\n}\n";
             string rv = run(tmp.path, "1", other);
             assertRegex("value: 42", rv);
-            assertRegex("other: builtins.ImportError: .*does not support loading in subinterpreters", rv);
+            assertRegex("other: builtins.ImportError: .*does not support loading in subinterpreters "
+                "\\(QORE_PYTHON_MAIN_INTERPRETER is set, but another Program has the main interpreter", rv);
+            # the errors of Cython modules and NumPy, which make the check themselves
+            foreach string text in ("Interpreter change detected - this module can only be loaded into one interpreter "
+                "per process.", "cannot load module more than once per process") {
+                rv = run(tmp.path, "1", replace(other, "import qmi_single\", \"other",
+                    sprintf("raise ImportError('%s')\", \"other", text)));
+                assertRegex("other: builtins.ImportError: " + text + " \\(QORE_PYTHON_MAIN_INTERPRETER is set", rv);
+            }
+            # other errors have no such text
+            rv = run(tmp.path, "1", replace(other, "import qmi_single\", \"other", "import qmi_none\", \"other"));
+            assertRegex("other: builtins.ModuleNotFoundError: No module named 'qmi_none'\n", rv);
         }
     }
 
@@ -276,15 +292,36 @@ auto sub call2(string f) { return PythonProgram::evalExpression(f)(argv[0], argv
         assertTrue(program().callFunction("is_main"));
     }
 
-    lateSandboxTest() {
-        Program p = program();
-        assertTrue(p.callFunction("is_main"));
-        assertEq(3, p.callFunction("expr", "1 + 2"));
-        p.setSandboxManager(python_test_sandbox());
-        assertThrows("PYTHON-ERROR", "cannot use the main Python interpreter", \p.callFunction(), ("expr", "1 + 2"));
-        assertThrows("PYTHON-ERROR", "cannot use the main Python interpreter", \p.callFunction(), ("keep", "x = 1"));
-        delete p;
-        assertTrue(program().callFunction("is_main"), "given up");
+    # a Program restricted first gets an interpreter of its own; one restricted after it got the main interpreter cannot
+    # use Python any more
+    lateRestrictionTest() {
+        const string Error = "a restricted Program cannot use the main interpreter .*restrict the Program or set its "
+            "sandbox manager first, then load the python module";
+        hash<string, code> restrictions = {
+            "sandbox manager": sub (Program p) { p.setSandboxManager(python_test_sandbox()); },
+            "PO_NO_UNCONTROLLED_APIS": sub (Program p) { p.setParseOptions(PO_NO_UNCONTROLLED_APIS); },
+        };
+        setenv(EnvVar, "1");
+        on_exit unsetenv(EnvVar);
+        foreach hash<auto> i in (restrictions.pairIterator()) {
+            {
+                Program p(PO_NEW_STYLE);
+                i.value(p);
+                p.loadModule("python");
+                # the module command runs Python code in the Program
+                p.issueModuleCmd("python", "import json");
+                assertTrue(program().callFunction("is_main"), i.key + ", then load: the main interpreter is free");
+            }
+            {
+                Program p = program();
+                assertTrue(p.callFunction("is_main"));
+                assertEq(3, p.callFunction("expr", "1 + 2"));
+                i.value(p);
+                assertThrows("PYTHON-ERROR", Error, \p.callFunction(), ("expr", "1 + 2"), "load, then " + i.key);
+                assertThrows("PYTHON-ERROR", Error, \p.callFunction(), ("keep", "x = 1"), "load, then " + i.key);
+            }
+            assertTrue(program().callFunction("is_main"), i.key + ": given up");
+        }
     }
 
     threadTest() {
@@ -350,12 +387,17 @@ auto sub call2(string f) { return PythonProgram::evalExpression(f)(argv[0], argv
         {
             Program p = program("1", "int sub pgm_id() { return 21; }\n");
             p.callFunction("keep", "import threading, sys\nevent = threading.Event()\nsys.qmi_event = event\n"
-                "sys.qmi_result = []\ndone = threading.Event()\nsys.qmi_done = done\n"
+                "sys.qmi_result = []\ndone = threading.Event()\nsys.qmi_done = done\nsys.qmi_new = threading.Event()\n"
                 "from qore.__root__ import pgm_id\ndef start(cb):\n    def work():\n        cb(1)\n"
                 "        sys.qmi_event.wait()\n        try:\n"
                 "            import qore.__root__\n"
                 "            sys.qmi_result.append(qore.__root__.pgm_id())\n"
-                "        except Exception as e:\n            sys.qmi_result.append(type(e).__name__)\n"
+                "        except Exception as e:\n            sys.qmi_result.append(str(e))\n"
+                "        def new():\n            try:\n                import qore.__root__\n"
+                "                sys.qmi_result.append(qore.__root__.pgm_id())\n"
+                "            except Exception as e:\n                sys.qmi_result.append(str(e))\n"
+                "            sys.qmi_new.set()\n"
+                "        threading.Thread(target=new, daemon=True).start()\n        sys.qmi_new.wait()\n"
                 "        sys.qmi_done.set()\n"
                 "    threading.Thread(target=work, daemon=True).start()");
             p.callFunction("call", "start", auto sub (auto v) { started.push(v); });
@@ -365,9 +407,12 @@ auto sub call2(string f) { return PythonProgram::evalExpression(f)(argv[0], argv
         assertTrue(p.callFunction("is_main"));
         p.callFunction("keep", "import sys\nsys.qmi_event.set()\nsys.qmi_done.wait()");
         list<auto> l = p.callFunction("expr", "sys.qmi_result");
-        assertEq(1, l.size());
-        assertNeq(22, l[0], "the thread does not belong to the new Program");
-        p.callFunction("keep", "del sys.qmi_event, sys.qmi_done, sys.qmi_result");
+        assertEq(2, l.size());
+        assertRegex("cannot import module 'qore.*has been deleted", l[0], "it does not belong to the new Program");
+        assertEq(22, l[1], "a thread that it starts now does");
+        p.callFunction("keep", "from qore.__root__ import pgm_id");
+        assertEq(22, p.callFunction("expr", "pgm_id()"), "the modules of the Program are its own");
+        p.callFunction("keep", "del sys.qmi_event, sys.qmi_done, sys.qmi_new, sys.qmi_result");
     }
 
     # the deletion of a Program waits for the calls that run in it
@@ -431,6 +476,158 @@ auto sub call2(string f) { return PythonProgram::evalExpression(f)(argv[0], argv
         assertEq(("one", "two"), (q.get(), q.get()));
     }
 
+    # what the first Program leaves in a Python module is an object of a deleted Program for the next one; Python's
+    # method cache, which the calls in the first Program fill, does not refer to the methods of the class any more
+    keptObjectTest() {
+        const string Deleted = "owning Qore (P|p)rogram has been deleted";
+        const string KeptSource = "class Kept {
+    public { int m = 1; static int sm = 5; }
+    const C = 7;
+    constructor(auto v) { }
+    string hi() { return 'hi'; }
+    static string shi() { return 'shi'; }
+}
+class KeptChild inherits Kept { string child() { return 'child'; } }
+int sub kept_func(int i) { return i + 1; }
+object sub kept() { return new Kept(1); }
+object sub kept_child() { return new KeptChild(1); }
+";
+        # Python expression -> the exception raised or the value expected
+        const hash<auto> Uses = {
+            "k['obj'].hi()": Deleted,
+            "k['obj'].hi": Deleted,
+            "k['obj'].m": Deleted,
+            "k['obj'].none": Deleted,
+            "setattr(k['obj'], 'm', 2)": Deleted,
+            "delattr(k['obj'], 'm')": Deleted,
+            "k['child'].hi()": Deleted,
+            "k['child'].child()": Deleted,
+            "k['queue'].size()": Deleted,
+            "k['bound']()": Deleted,
+            "k['unbound'](k['obj'])": Deleted,
+            "k['static']()": Deleted,
+            "k['func'](1)": Deleted,
+            "k['cls']()": Deleted,
+            "k['cls'](None)": Deleted,
+            "k['cls'].hi(k['obj'])": "has no attribute 'hi'",
+            "k['cls'].shi()": "has no attribute 'shi'",
+            "k['sub']()": Deleted,
+            "k['subobj'].hi()": Deleted,
+            "k['subobj'].hi2()": Deleted,
+            "k['subobj'].m": Deleted,
+            "k['subbound']()": Deleted,
+            "type('New', (k['cls'],), {})()": Deleted,
+            "'hi' in dir(k['obj'])": False,
+            "'hi2' in dir(k['subobj'])": True,
+            "k['obj'].__class__ is k['cls'] and isinstance(k['subobj'], k['cls'])": True,
+            "k['cls'].__name__ + k['cls'].__doc__ + k['bound'].__doc__ + k['bound'].__name__":
+                "^KeptPython wrapper class for Qore class KeptPython wrapper for Qore class method Kept::hi\\(\\)hi$",
+            "repr(k['obj'])": "^Qore .*Kept object ",
+            "k['obj'] == k['obj'] and hash(k['obj']) == hash(k['obj'])": True,
+            "k['cls'].C": 7,
+        };
+
+        # the methods are called in the first Program or not, which fills the method cache of Python
+        foreach bool used in (True, False) {
+            string label = used ? "used" : "not used";
+            {
+                Program p = program("1", KeptSource);
+                assertTrue(p.callFunction("is_main"));
+                p.callFunction("keep", "import json\nfrom qore.__root__ import Kept, kept_func\nclass Sub(Kept):\n"
+                    "    def hi2(self):\n        return self.hi() + '2'\n"
+                    "def keep_it(o, child):\n    s = Sub(1)\n    json.qmi = {'obj': o, 'child': child, 'subobj': s, "
+                    "'bound': o.hi, 'unbound': Kept.hi, 'static': Kept.shi, 'cls': Kept, 'sub': Sub, "
+                    "'subbound': s.hi, 'func': kept_func}\n    return s\n"
+                    "def queue(q):\n    json.qmi['queue'] = q\n    return q.size()\n"
+                    "def use():\n    k = json.qmi\n"
+                    "    return [k['obj'].hi(), k['child'].hi(), k['child'].child(), k['subobj'].hi(), "
+                    "k['subobj'].hi2(), k['bound'](), k['unbound'](k['obj']), k['static'](), k['subbound'](), "
+                    "k['func'](1), k['obj'].m, k['cls'].shi(), k['cls'].hi(k['obj']), k['sub'](1).hi()]");
+                p.callFunction("call2", "keep_it", p.callFunction("kept"), p.callFunction("kept_child"));
+                p.callFunction("call", "queue", new Queue());
+                if (used) {
+                    assertEq(("hi", "hi", "child", "hi", "hi2", "hi", "hi", "shi", "hi", 2, 1, "shi", "hi", "hi"),
+                        p.callFunction("expr", "use()"));
+                }
+            }
+            Program p = program("1", KeptSource);
+            assertTrue(p.callFunction("is_main"));
+            # memory that the first Program has freed is used again
+            p.callFunction("keep", "import json, gc\nk = json.qmi\n"
+                "junk = [bytes(n % 200 + 1) for n in range(20000)]\njunk2 = [(n, n) for n in range(20000)]");
+            # twice: also when the uses have filled the cache again
+            foreach int i in (xrange(2)) {
+                foreach string expr in (keys Uses) {
+                    auto expected = Uses{expr};
+                    string desc = sprintf("%s: %s (%d)", label, expr, i);
+                    if (expected === Deleted || expected =~ /^has no/) {
+                        try {
+                            auto v = p.callFunction("expr", expr);
+                            fail(sprintf("%s: no exception, value: %y", desc, v));
+                        } catch (hash<ExceptionInfo> ex) {
+                            assertRegex(expected, ex.desc, desc);
+                        }
+                    } else if (expected.typeCode() == NT_STRING) {
+                        assertRegex(expected, p.callFunction("expr", expr), desc);
+                    } else {
+                        assertEq(expected, p.callFunction("expr", expr), desc);
+                    }
+                }
+            }
+            # a class with the same name in the new Program is not affected
+            p.callFunction("keep", "from qore.__root__ import Kept");
+            assertEq("hi", p.callFunction("expr", "Kept(None).hi()"));
+            # the objects can be released
+            p.callFunction("keep", "import weakref\nrefs = [weakref.ref(k[n]) for n in ('obj', 'child', 'subobj', "
+                "'queue', 'cls', 'sub')]\ndel k, json.qmi\ngc.collect()");
+            assertEq((), p.callFunction("expr", "[repr(r()) for r in refs if r() is not None]"), label);
+        }
+    }
+
+    # the other Python objects that are made for a Program
+    keptOtherTest() {
+        const string OtherSource = "hashdecl KeptHash { int i = 1; }
+enum KeptEnum { A = 1, B = 2 }
+class KeptArg { string hi() { return 'hi'; } }
+code sub closure(int n) { return int sub (auto v) { return v + n; }; }
+sub fail() { throw 'KEPT-ERROR', 'kept', new KeptArg(); }
+sub take(auto v) { }
+auto sub give(string e) { return PythonProgram::evalExpression(e); }
+";
+        {
+            Program p = program("1", OtherSource);
+            p.callFunction("keep", "import json, threading\n"
+                "from qore.__root__ import KeptHash, KeptEnum, KeptArg, fail\n"
+                "try:\n    fail()\nexcept Exception as e:\n    ex = e\n"
+                "local = threading.local()\nlocal.o = KeptArg()\n"
+                "json.qmi = {'hash': KeptHash, 'h': KeptHash(), 'enum': KeptEnum, 'e': KeptEnum.B, 'ex': ex, "
+                "'arg': ex.arg, 'local': local}\n"
+                "def keep_closure(c):\n    json.qmi['closure'] = c\n    return c(1)");
+            assertEq(3, p.callFunction("call", "keep_closure", p.callFunction("closure", 2)));
+        }
+        Program p = program("1", OtherSource);
+        assertTrue(p.callFunction("is_main"));
+        p.callFunction("keep", "import json, gc\nfrom qore.__root__ import take\nk = json.qmi\n"
+            "junk = [bytes(n % 200 + 1) for n in range(20000)]\n"
+            "def attempt(f):\n    try:\n        return f()\n    except Exception as e:\n"
+            "        return type(e).__name__ + ': ' + str(e)\n"
+            "def raise_it():\n    raise k['ex']");
+        const string Error = "RuntimeError: .*owning Qore Program has been deleted";
+        assertRegex(Error, p.callFunction("expr", "attempt(lambda: k['hash']())"));
+        assertRegex(Error, p.callFunction("expr", "attempt(lambda: take(k['h']))"));
+        assertRegex(Error, p.callFunction("expr", "attempt(lambda: take(k['e']))"));
+        assertRegex(Error, p.callFunction("expr", "attempt(lambda: k['arg'].hi())"));
+        assertEq({"i": 1}, p.callFunction("expr", "dict(k['h'])"));
+        assertEq("B", p.callFunction("expr", "k['e'].name"));
+        assertEq("KEPT-ERROR", p.callFunction("expr", "k['ex'].err"));
+        assertThrows("KEPT-ERROR", "kept", \p.callFunction(), ("expr", "raise_it()"));
+        # the thread that made the thread-local object has a new Python thread state
+        assertFalse(p.callFunction("expr", "hasattr(k['local'], 'o')"));
+        p.callFunction("expr", "attempt(lambda: k['closure'](1))");
+        p.callFunction("keep", "del k, json.qmi\ngc.collect()");
+        assertEq(3, p.callFunction("expr", "1 + 2"));
+    }
+
     # skips the test if Python code cannot import Java classes
     private checkJava() {
         try {
@@ -462,6 +659,98 @@ auto sub call2(string f) { return PythonProgram::evalExpression(f)(argv[0], argv
         foreach string value in ("0", "1") {
             assertRegex("size: 0;size: 0;size: 0;size: 0;$", run(tmp.path, value, src), value);
         }
+    }
+
+    # Java packages are modules that look up their classes when they are used
+    keptJavaTest() {
+        checkJava();
+        foreach string value in ("0", "1") {
+            {
+                Program p = program(value);
+                assertEq(value == "1", p.callFunction("is_main"));
+                p.callFunction("keep", "import json\nfrom java.java.util import ArrayList\nimport java.java.util\n"
+                    "a = ArrayList()\njson.qmi = {'obj': a, 'cls': ArrayList, 'package': java.java.util, "
+                    "'bound': a.size}");
+                assertEq(0, p.callFunction("expr", "json.qmi['bound']() + json.qmi['obj'].size()"));
+            }
+            Program p = program(value);
+            if (value == "1") {
+                p.callFunction("keep", "import json\nk = json.qmi\ndel json.qmi");
+                foreach string expr in ("k['obj'].size()", "k['cls']()", "k['bound']()", "k['package'].HashMap",
+                    "k['package'].Nothing") {
+                    assertThrows("builtins.RuntimeError", "owning Qore (P|p)rogram has been deleted", \p.callFunction(),
+                        ("expr", expr), expr);
+                }
+                assertThrows("builtins.AttributeError", \p.callFunction(), ("expr", "type(k['package'])('x').y"));
+            }
+            p.callFunction("keep", "import java.java.util\nfrom java.java.util import HashMap");
+            assertEq(0, p.callFunction("expr", "HashMap().size() + java.java.util.ArrayList().size()"));
+        }
+    }
+
+    # an instance of a Python subclass is referenced by its Qore object until the Program is deleted: the collector does
+    # not count that reference afterwards, or it would clear an object in use
+    keptObjectCollectorTest() {
+        const string CollectorSource = "class Kept { string get() { return 'kept'; } }";
+        {
+            Program p = program("1", CollectorSource);
+            p.callFunction("keep", "import json, gc\nfrom qore.__root__ import Kept\nclass Sub(Kept):\n"
+                "    def collect(self):\n        gc.collect()\n        try:\n            return self.get()\n"
+                "        except Exception as e:\n            return str(e)\n"
+                "json.qmi = [Sub()]");
+            assertEq("kept", p.callFunction("expr", "json.qmi[0].collect()"));
+        }
+        Program p = program("1", CollectorSource);
+        p.callFunction("keep", "import json");
+        # only the call references the object while the collector runs
+        assertRegex("owning Qore Program has been deleted", p.callFunction("expr", "json.qmi.pop().collect()"));
+        p.callFunction("keep", "del json.qmi");
+    }
+
+    # a signal handler of a deleted Program stays set and runs in the next one
+    signalHandlerTest() {
+        if (Qore::PlatformOS == "Windows") {
+            testSkip("POSIX signals are needed");
+        }
+        const string SignalSource = "class Kept { string get() { return 'handler'; } }";
+        # Qore blocks signals in its threads: the thread receives the signal that it raises
+        const string RaiseSignal = "def raise_it():\n"
+            "    old = signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGUSR1])\n    try:\n"
+            "        signal.raise_signal(signal.SIGUSR1)\n    finally:\n"
+            "        signal.pthread_sigmask(signal.SIG_SETMASK, old)\n";
+        {
+            Program p = program("1", SignalSource);
+            p.callFunction("keep", "import json, signal\nfrom qore.__root__ import Kept, is_main\n" + RaiseSignal +
+                "class Sub(Kept):\n    pass\njson.qmi = []\n"
+                "def install():\n    o = Kept()\n    bound = o.get\n    def handler(n, f):\n"
+                "        for c in (lambda: o.get(), bound, is_main, Kept, Sub):\n"
+                "            try:\n                json.qmi.append(str(c()))\n            except Exception as e:\n"
+                "                json.qmi.append(str(e))\n"
+                "    signal.signal(signal.SIGUSR1, handler)\n    raise_it()\n    return len(json.qmi)");
+            assertEq(5, p.callFunction("expr", "install()"));
+            assertEq("handler", p.callFunction("expr", "json.qmi[0]"));
+        }
+        Program p = program();
+        assertTrue(p.callFunction("is_main"));
+        p.callFunction("keep", "import json, signal\n" + RaiseSignal + "json.qmi.clear()\n"
+            "junk = [bytes(n % 200 + 1) for n in range(20000)]\nraise_it()");
+        list<auto> l = p.callFunction("expr", "json.qmi");
+        assertEq(5, l.size(), "the handler ran");
+        map assertRegex("owning Qore (P|p)rogram has been deleted", $1), l;
+        p.callFunction("keep", "signal.signal(signal.SIGUSR1, signal.SIG_DFL)\ndel json.qmi");
+
+        # an exception that such a handler raises is raised in the code that the signal interrupts
+        delete p;
+        {
+            Program p1 = program();
+            p1.callFunction("keep", "import signal\nfrom qore.__root__ import is_main\ndef handler(n, f):\n"
+                "    is_main()\nsignal.signal(signal.SIGUSR1, handler)");
+        }
+        Program p2 = program();
+        assertThrows("builtins.RuntimeError", "owning Qore program has been deleted", \p2.callFunction(), ("keep",
+            "import signal\n" + RaiseSignal + "raise_it()"));
+        p2.callFunction("keep", "signal.signal(signal.SIGUSR1, signal.SIG_DFL)");
+        assertEq(3, p2.callFunction("expr", "1 + 2"));
     }
 
     exceptionTest() {

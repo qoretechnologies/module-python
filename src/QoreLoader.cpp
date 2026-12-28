@@ -175,7 +175,7 @@ PyObject* QoreLoader::exec_module(PyObject* self, PyObject* args) {
 
     printd(5, "QoreLoader::exec_module() mod: '%s'\n", name_str);
     QorePythonProgram* qore_python_pgm = QorePythonProgram::getContextOrRaisePython();
-    if (!qore_python_pgm) {
+    if (!qore_python_pgm || qore_python_pgm->checkImport(orig_name_str)) {
         return nullptr;
     }
     QoreProgram* mod_pgm = qore_python_pgm->getQoreProgram();

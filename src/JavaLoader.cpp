@@ -138,6 +138,9 @@ PyObject* JavaLoader::create_module(PyObject* self, PyObject* args) {
         PyErr_Format(PyExc_ImportError, "JavaLoader.create_module(): module '%s' is not a Java module", name_str);
         return nullptr;
     }
+    if (qore_python_pgm->checkImport(name_str)) {
+        return nullptr;
+    }
     QoreString mname(name_str);
     // create new namespace
     [[maybe_unused]] QoreProgram* mod_pgm = qore_python_pgm->getQoreProgram();

@@ -34,6 +34,10 @@ Python modules for imported Qore namespaces.");
 
 static PyObject* ModuleNamespace_getattro(PyObject* self, PyObject* key);
 
+static ModuleNamespace* get_namespace(PyObject* py_mns) {
+    return reinterpret_cast<ModuleNamespace*>(reinterpret_cast<char*>(py_mns) + PyModule_Type.tp_basicsize);
+}
+
 // the modules of namespaces are modules (a subtype of PyModule_Type) with the namespace after the module's data
 static int ModuleNamespace_traverse(PyObject* self, visitproc visit, void* arg) {
     // the object of a heap type holds a reference to its type
@@ -43,6 +47,8 @@ static int ModuleNamespace_traverse(PyObject* self, visitproc visit, void* arg) 
 
 static void ModuleNamespace_dealloc(PyObject* self) {
     PyTypeObject* type = Py_TYPE(self);
+    // the handle is released after the module: releasing the module can run Python code that uses it
+    std::unique_ptr<std::shared_ptr<QorePythonDeclHandle>> handle(get_namespace(self)->handle);
     PyModule_Type.tp_dealloc(self);
     Py_DECREF(type);
 }
@@ -73,10 +79,6 @@ bool ModuleNamespace_Check(PyObject* obj) {
     return types && PyObject_TypeCheck(obj, types->module_namespace);
 }
 
-static ModuleNamespace* get_namespace(PyObject* py_mns) {
-    return reinterpret_cast<ModuleNamespace*>(reinterpret_cast<char*>(py_mns) + PyModule_Type.tp_basicsize);
-}
-
 PyObject* ModuleNamespace_New(const char* name, const QoreNamespace* ns) {
     // Create the module by calling the type with the name argument
     // This properly calls tp_new and tp_init, ensuring the module dictionary is initialized
@@ -95,9 +97,12 @@ PyObject* ModuleNamespace_New(const char* name, const QoreNamespace* ns) {
     assert(PyModule_Check(*self));
 
     ModuleNamespace* mns = get_namespace(*self);
-    assert(!mns->ns);
-    mns->ns = const_cast<QoreNamespace*>(ns);
-    //printd(5, "ModuleNamespace_New() %s: %p (%s)\n", name, *self, ns->getName());
+    assert(!mns->handle);
+    if (ns) {
+        mns->handle = new std::shared_ptr<QorePythonDeclHandle>(QorePythonDeclHandle::create(ns, ns->getProgram(),
+            QorePythonDeclHandle::NAMESPACE, ns->getName()));
+    }
+    //printd(5, "ModuleNamespace_New() %s: %p (%s)\n", name, *self, ns ? ns->getName() : "n/a");
     return self.release();
 }
 
@@ -110,18 +115,33 @@ static PyObject* ModuleNamespace_getattro(PyObject* self, PyObject* key) {
     // now try to resolve it
     assert(PyUnicode_Check(key));
     const char* key_str = PyUnicode_AsUTF8(key);
+    if (!key_str) {
+        return nullptr;
+    }
     // do not try to look up dunder attributes
     if (key_str[0] == '_' && key_str[1] == '_') {
+        return nullptr;
+    }
+    ModuleNamespace* mns = get_namespace(self);
+    if (!mns->handle) {
+        // the AttributeError is raised
         return nullptr;
     }
     QorePythonQoreEntryHelper qeh;
     if (!qeh.check()) {
         return nullptr;
     }
-    ModuleNamespace* mns = get_namespace(self);
-    printd(5, "ModuleNamespace_getattro() obj: %p ns: %p (%s) attr: %s: %p\n", self, mns->ns, mns->ns->getName(), key_str, attr);
+    // the namespace is not freed while the class is looked up
+    QorePythonDeclHandle* handle = mns->handle->get();
+    QorePythonDeclUse use(handle);
+    if (!use) {
+        handle->raiseDeleted();
+        return nullptr;
+    }
+    QoreNamespace* ns = const_cast<QoreNamespace*>(static_cast<const QoreNamespace*>(handle->getDecl()));
+    printd(5, "ModuleNamespace_getattro() obj: %p ns: %p (%s) attr: %s\n", self, ns, ns->getName(), key_str);
 
-    QoreProgram* qpgm = mns->ns->getProgram();
+    QoreProgram* qpgm = ns->getProgram();
     QorePythonProgram* qore_python_pgm = QorePythonProgram::getContextOrRaisePython();
     if (!qore_python_pgm) {
         return nullptr;
@@ -134,17 +154,17 @@ static PyObject* ModuleNamespace_getattro(PyObject* self, PyObject* key) {
         return nullptr;
     }
     CurrentProgramRuntimeExternalParseContextHelper prpch;
-    QoreClass* qc = mns->ns->findLocalClass(key_str);
+    QoreClass* qc = ns->findLocalClass(key_str);
     if (!qc) {
         // try to load the class dynamically
-        qc = mns->ns->findLoadLocalClass(key_str);
+        qc = ns->findLoadLocalClass(key_str);
     }
-    printd(5, "ModuleNamespace_getattro() %s.%s qc: %p\n", mns->ns->getName(), key_str, qc);
+    printd(5, "ModuleNamespace_getattro() %s.%s qc: %p\n", ns->getName(), key_str, qc);
     if (!qc) {
         return nullptr;
     }
     PyErr_Clear();
-    if (qc && qore_python_pgm->importQoreClassToPython(self, *qc, mns->ns->getName())) {
+    if (qc && qore_python_pgm->importQoreClassToPython(self, *qc, ns->getName())) {
         return nullptr;
     }
     return PyModule_Type.tp_getattro(self, key);

@@ -445,8 +445,20 @@ bool QorePythonProgram::isMainInterpreterRefused() const {
     if (!claimed_main || !qpgm) {
         return false;
     }
+    if (qpgm->getParseOptions() & PO_NO_UNCONTROLLED_APIS) {
+        return true;
+    }
     QoreSandboxManagerHelper smh(qpgm);
     return static_cast<bool>(smh);
+}
+
+int QorePythonProgram::checkImport(const char* name) const {
+    if (claimed_main || !main_program_used || interpreter != PyInterpreterState_Main() || qore_python_is_host()) {
+        return 0;
+    }
+    PyErr_Format(PyExc_ImportError, "cannot import module '%s': the Qore Program of the Python code that runs on this "
+        "thread has been deleted", name);
+    return -1;
 }
 
 bool QorePythonProgram::claimMainInterpreter() {
@@ -1416,7 +1428,11 @@ void QorePythonProgram::clearPersistentReferences() {
             object = (*entry)->release();
             persistent_references.erase(entry);
         }
-        Py_XDECREF(object);
+        if (object) {
+            // the object can live on if the interpreter is not ended
+            PythonQoreClass::clearSelfReference(object);
+            Py_DECREF(object);
+        }
     }
 }
 
@@ -5865,6 +5881,33 @@ static int qore_python_get_exception_location(PyObject* traceback, QoreExternalP
     return 0;
 }
 
+void QorePythonProgram::addImportErrorHint(QoreStringNode& desc) const {
+    if (!owns_interpreter || !qore_python_use_main_interpreter()) {
+        return;
+    }
+    // the texts of the errors for a native module that cannot be loaded into another interpreter: CPython's, if the
+    // check of the interpreter is enabled, the one of modules made with Cython, and NumPy's
+    bool refused = false;
+    for (const char* text : {"does not support loading in subinterpreters",
+        "can only be loaded into one interpreter per process", "cannot load module more than once per process"}) {
+        if (desc.find(text) >= 0) {
+            refused = true;
+            break;
+        }
+    }
+    if (!refused) {
+        return;
+    }
+    {
+        AutoLocker al(py_thr_lck);
+        if (!main_program) {
+            return;
+        }
+    }
+    desc.concat(" (QORE_PYTHON_MAIN_INTERPRETER is set, but another Program has the main interpreter: one Program at a "
+        "time can use it, and PythonProgram objects and child Programs never do)");
+}
+
 void QorePythonProgram::raiseQoreException(ExceptionSink& xsink, PyObject* ex_type, PyObject* ex_value,
         PyObject* traceback, pyobj_set_t& seen, const QoreExternalProgramLocationWrapper* chained_loc) {
     seen.insert(ex_value);
@@ -5955,6 +5998,9 @@ void QorePythonProgram::raiseQoreException(ExceptionSink& xsink, PyObject* ex_ty
         PyTypeObject* py_cls = is_instance ? Py_TYPE(ex_value) : reinterpret_cast<PyTypeObject*>(ex_type);
         err = qore_python_get_exception_name(py_cls);
         desc = qore_python_get_string(ex_value);
+        if (PyErr_GivenExceptionMatches(ex_value, PyExc_ImportError)) {
+            addImportErrorHint(**desc);
+        }
         // the argument is the Python exception object
         if (is_instance) {
             arg = get_arg(ex_value, **desc);

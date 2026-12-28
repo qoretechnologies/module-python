@@ -292,7 +292,7 @@ Python variable after a child Program is deleted), so they do not hold the decla
 - the capsules of the class type (`__$QCLS__`), of method functions (`method_capsule_t`), of static member
   descriptors (`static_member_capsule_t`), of hashdecl types and enum classes hold the handle
 - a declaration is only used while a `QorePythonDeclUse` of its handle is held: a use fails once the handle is invalid,
-  and the operation raises `RuntimeError` ("the Qore Program that declared it has been deleted"); a use is held while
+  and the operation raises `RuntimeError` ("the owning Qore Program has been deleted"); a use is held while
   the Qore code that uses the declaration runs (a constructor or method call, the default values of a hashdecl)
 - the Program cleanup callback (`python_program_cleanup()`), after deleting the Program's own Python program, calls
   `QorePythonDeclHandle::invalidate()`: the Program's handles are removed from the registry, marked invalid, and the
@@ -406,19 +406,24 @@ interpreter), whose types one of them clears when it is deleted; and the program
 could not be told from its interpreter.  The global program (`qore_python_pgm`) is also a program of the main
 interpreter; `getThreadContext()` gives the threads that Python created since the claim (`PyThreadState_GetID()`,
 which increases in an interpreter) to `main_program`, and older ones, which code of a deleted Program started, to the
-global program.
+global program.  A thread that such an older thread starts after the claim belongs to `main_program`: Python does not
+record which thread started another one.  Code that runs with the global program in the main interpreter cannot make
+modules for Qore and Java namespaces once a program has used the interpreter (`checkImport()`): they would stay in
+`sys.modules`, where the program that has the interpreter would get them instead of its own.
 
 **Other interpreters.**  A library with single-phase initialization that is loaded in the main interpreter is
 initialized there again when a subinterpreter imports it, which overwrites the static data that the first copy uses:
 PyTorch crashed in this way when the jni module listed the same package in two Programs.  When the variable is set, or
 once a program has claimed the main interpreter, subinterpreters are created with `check_multi_interp_extensions`, and
 CPython refuses the import with `ImportError` before the init function runs again.  Python 3.11 has no such check.
+`addImportErrorHint()` adds to the description of this error in Qore, and of the ones of Cython modules and NumPy, which
+make such a check themselves, that another program has the main interpreter.
 
 **Restrictions.**  The state of the main interpreter outlives the Program and is used by the next one, so a Program
-with a sandbox manager or `PO_NO_UNCONTROLLED_APIS`, and code that a sandbox governs, never get it.  A sandbox manager
-can be set after the interpreter was selected: `setContext()` then refuses the calls from Qore
-(`isMainInterpreterRefused()`, `PYTHON-ERROR`), while references can still be released.  If Python hosts the process
-(`qore_python_is_host()`), the main interpreter is the host's.
+with a sandbox manager or `PO_NO_UNCONTROLLED_APIS`, and code that a sandbox governs, never get it.  Both can be set
+after the interpreter was selected: `setContext()` then refuses the calls from Qore (`isMainInterpreterRefused()`,
+`PYTHON-ERROR`), while references can still be released.  If Python hosts the process (`qore_python_is_host()`), the
+main interpreter is the host's.
 
 **Preparation** (`initMainInterpreter()`).  `threading` is imported with the main thread state, as Python 3.12 and
 earlier take the thread state that imports it as the one of the main thread, which must not be a state of the program.
@@ -433,6 +438,20 @@ that they hold while the Program is valid; `releaseMainInterpreter()` deletes th
 those of threads that Python created), forgets the Python objects of Qore objects (`forgetProxies()`), whose types
 belonged to the program, and gives up the claim.  `atexit` callbacks do not run then and threads are not joined: the
 modules of libraries stay loaded for the next program, as they cannot be loaded again, and need both.
+
+**Kept objects.**  Python code can use the program's types after its end, as another module, a signal handler or a
+thread can hold them, so nothing in `deleteIntern()` may rely on the end of the interpreter:
+- `PythonQoreClass::clearMethods()` calls `PyType_Modified()` after it removes the methods from the dict of a type, and
+  releases the methods only then: Python's method cache has borrowed references to the attributes that it found in the
+  type and its subclasses, and the next lookup used the freed method.
+- The type keeps the handle of its Qore class, which `QorePythonDeclHandle::endType()` ends, also for a class without a
+  Program (ex: `Qore::Thread::Queue`): an attribute access or a constructor call raises `RuntimeError` ("the owning Qore
+  Program has been deleted"), as functions and bound methods do.
+- The module of a Java package looks up the classes of its Qore namespace when they are used, with a
+  `QorePythonDeclHandle` of the namespace, as the namespace is freed with its Program.
+- An instance of a Python subclass is referenced by the private data of its Qore object, which `py_traverse()` reports
+  to the cycle collector.  The program releases this reference, so `clearSelfReference()` ends the report: the
+  collector would otherwise clear an object that only a running call references.
 
 **Exit functions.**  The module does not finalize Python when it is deleted (see `QORE_ALLOW_PYTHON_SHUTDOWN` in
 `python-module.cpp`) and keeps the GIL.  If a program used the main interpreter, its `atexit` functions run first

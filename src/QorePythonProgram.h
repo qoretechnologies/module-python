@@ -385,10 +385,19 @@ public:
     */
     DLLLOCAL static void runMainExitFunctions();
 
-    //! Returns true if the program has claimed the main interpreter and its Program got a sandbox manager since then
-    /** Such a program is refused (fail closed): see mayUseMainInterpreter()
+    //! Returns true if the program has claimed the main interpreter and its Program was restricted since then
+    /** The Program got a sandbox manager or PO_NO_UNCONTROLLED_APIS after it loaded the module.  Calls to Python from
+        such a Program are refused (fail closed): see mayUseMainInterpreter()
     */
     DLLLOCAL bool isMainInterpreterRefused() const;
+
+    //! Checks that the program can make the Python module of a Qore or Java namespace
+    /** Code of a deleted Program that had the main interpreter (ex: in a thread that Python created) runs in the context
+        of the global program: a module made for that would stay in sys.modules for the program that has the interpreter
+        now, or for the next one
+        @return 0 for OK, -1 with an ImportError set
+    */
+    DLLLOCAL int checkImport(const char* name) const;
 
     //! Returns true if the program is being or has been destroyed (does not require GIL)
     DLLLOCAL bool isDestroyed() const {
@@ -793,7 +802,8 @@ protected:
 
     //! the ID of the last thread state created in the main interpreter before main_program claimed it
     /** A thread that Python created earlier (ex: by the code of a Program that has been deleted) does not belong to
-        main_program; protected by py_thr_lck
+        main_program.  A thread that such an old thread starts later has a newer state and belongs to the program that
+        has the interpreter then: Python does not record which thread started another one; protected by py_thr_lck
     */
     DLLLOCAL static uint64_t main_program_first_state;
 
@@ -906,6 +916,11 @@ protected:
 
     //! for weak refs
     QoreReferenceCounter weak_refs;
+
+    //! adds the reason to the description of the ImportError for a library that needs the main interpreter
+    /** Only if QORE_PYTHON_MAIN_INTERPRETER is set and another program has the main interpreter.  Takes py_thr_lck
+    */
+    DLLLOCAL void addImportErrorHint(QoreStringNode& desc) const;
 
     //! Raises the Qore exception for the Python exception given and for the exceptions chained to it
     /** @param xsink the exception is added to the exceptions in the sink

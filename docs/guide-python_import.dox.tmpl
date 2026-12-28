@@ -85,12 +85,16 @@ QORE_PYTHON_MAIN_INTERPRETER=1 qore my-program.qr
     - all %Programs in a process that %Python hosts (\c import \c qoreloader): the main interpreter belongs to the
       %Python program there
 
-    If a sandbox manager is set for a %Program that already uses the main interpreter, calls from the %Program to
-    %Python raise \c PYTHON-ERROR.
+    Restrict a %Program first, then load the module: if a sandbox manager or
+    @ref Qore::PO_NO_UNCONTROLLED_APIS "PO_NO_UNCONTROLLED_APIS" is set for a %Program that already uses the main
+    interpreter, all further calls from the %Program to %Python raise \c PYTHON-ERROR ("a restricted Program cannot use
+    the main interpreter").
 
     When the variable is set, the subinterpreters of the other %Programs refuse native libraries that do not declare
     support for subinterpreters: importing one raises \c builtins.ImportError ("module ... does not support loading in
-    subinterpreters"), as it could otherwise damage the same library in the main interpreter.
+    subinterpreters"), as it could otherwise damage the same library in the main interpreter.  If another %Program has
+    the main interpreter then, the description of this exception in %Qore, which can be chained to the one that a library
+    raises for it, says so and names the variable; creating the %Program raises no exception.
 
     @warning %Python 3.11 has no such check: do not import a library that needs the main interpreter in another
     %Program there.
@@ -100,9 +104,19 @@ QORE_PYTHON_MAIN_INTERPRETER=1 qore my-program.qr
     - the %Python modules that it loaded stay loaded, with their state, and the next %Program that uses the main
       interpreter gets them; it does not get the global variables of the earlier %Program or the %Python modules made
       for its %Qore namespaces
+    - the state of the interpreter and of the process that the %Python code changed also stays for the next %Program:
+      \c sys.path, \c sys.argv, \c sys.excepthook, names added to \c builtins, \c os.environ, and signal handlers set
+      with \c signal.signal(); such a handler runs in the %Program that has the main interpreter when the signal
+      arrives, and an exception that it raises is raised in that %Program's code
+    - %Qore functions, classes, methods and objects that %Python code left in a module, or that a signal handler or a
+      thread uses, cannot be used by the next %Program: this raises \c RuntimeError ("the owning Qore Program has been
+      deleted"), or \c AttributeError for the methods of a class that are looked up in the class itself; an object
+      that is released later cannot run its %Qore destructor, as for all objects that exist longer than their %Program
     - \c sys.stdout and \c sys.stderr are flushed; functions registered with \c atexit run when the process ends, when
       no %Program exists any more, so they cannot call %Qore code
-    - the deletion does not wait for threads that %Python code started; they continue to run until the process ends
+    - the deletion does not wait for threads that %Python code started; they continue to run until the process ends,
+      with the %Python modules that the next %Program uses, and cannot import \c qore or \c java modules any more; a
+      thread that such a thread starts later belongs to the %Program that has the main interpreter then
 
     \c os.fork() is allowed in the main interpreter, but the child process crashes if any subinterpreter exists (a
     %Python restriction).

@@ -1688,9 +1688,9 @@ QorePythonHelper::QorePythonHelper(const QorePythonProgram* pypgm, ExceptionSink
         if (python_fork_lost) {
             qore_python_raise_fork_error(xsink);
         } else if (!old_state.valid && new_pypgm->isMainInterpreterRefused()) {
-            xsink->raiseException("PYTHON-ERROR", "the Python program of a Program with a sandbox cannot use the main "
-                "Python interpreter (QORE_PYTHON_MAIN_INTERPRETER); set the sandbox manager of the Program before "
-                "the Program loads the python module, so that it gets an interpreter of its own");
+            xsink->raiseException("PYTHON-ERROR", "a restricted Program cannot use the main interpreter "
+                "(QORE_PYTHON_MAIN_INTERPRETER): restrict the Program or set its sandbox manager first, then load the "
+                "python module, so that the Program gets an interpreter of its own");
         } else if (wasInterrupted()) {
             xsink->raiseException("PROGRAM-INTERRUPTED",
                 "program execution was interrupted while acquiring the Python GIL");
