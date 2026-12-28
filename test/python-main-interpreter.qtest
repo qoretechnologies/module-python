@@ -54,6 +54,7 @@ auto sub call2(string f) { return PythonProgram::evalExpression(f)(argv[0], argv
         addTestCase("deletion while a Python call runs", \deleteInUseTest());
         addTestCase("Qore objects are released with the Program", \objectTest());
         addTestCase("a Qore object given to two Programs in turn", \sharedObjectTest());
+        addTestCase("Java imports in several Programs", \javaImportTest());
         addTestCase("exceptions", \exceptionTest());
         addTestCase("symbols that cannot be converted", \unusableSymbolTest());
         addTestCase("output is flushed at the end of the process", \flushTest());
@@ -428,6 +429,39 @@ auto sub call2(string f) { return PythonProgram::evalExpression(f)(argv[0], argv
         assertFalse(p.callFunction("call", "use", q));
         p.callFunction("keep", "del json.qmi_q");
         assertEq(("one", "two"), (q.get(), q.get()));
+    }
+
+    # skips the test if Python code cannot import Java classes
+    private checkJava() {
+        try {
+            load_module("jni");
+        } catch (hash<ExceptionInfo> ex) {
+            testSkip("the jni module is not available: " + ex.err);
+        }
+        {
+            Program p = program("0");
+            p.callFunction("keep", "import sysconfig");
+            if (p.callFunction("expr", "bool(sysconfig.get_config_var('Py_GIL_DISABLED'))")) {
+                testSkip("free-threaded Python does not support the jni module");
+            }
+        }
+    }
+
+    # the jni module is loaded into each Program whose Python code imports Java classes; in another process, as the
+    # Programs created here have the module already
+    javaImportTest() {
+        checkJava();
+        TmpDir tmp("python-main-interpreter-");
+        string src = "const Src = \"%requires python\\nauto sub t(string s) { PythonProgram::evalStatementKeep(s); "
+            "return PythonProgram::evalExpression('ArrayList().size()'); }\";\n"
+            "list<string> imports = (\"from java.java.util import ArrayList\", "
+            "\"import java.java.util\\nArrayList = java.java.util.ArrayList\");\n"
+            "list<Program> l();\nforeach string s in (imports + imports) {\n    Program p(PO_NEW_STYLE);\n"
+            "    p.parse(Src, 'p');\n    printf(\"size: %d;\", p.callFunction('t', s));\n"
+            "    # some Programs exist at the same time\n    if ($# < 2) {\n        l += p;\n    }\n}\n";
+        foreach string value in ("0", "1") {
+            assertRegex("size: 0;size: 0;size: 0;size: 0;$", run(tmp.path, value, src), value);
+        }
     }
 
     exceptionTest() {

@@ -102,11 +102,10 @@ PyObject* JavaLoader::create_module(PyObject* self, PyObject* args) {
     if (!qore_python_pgm) {
         return nullptr;
     }
+    if (load_jni_module(qore_python_pgm)) {
+        return nullptr;
+    }
     if (!jni_module_find_create_java_namespace) {
-        if (load_jni_module(qore_python_pgm)) {
-            return nullptr;
-        }
-
         jni_module_find_create_java_namespace = (jni_module_find_create_java_namespace_t)dlsym(RTLD_DEFAULT,
             "jni_module_find_create_java_namespace");
         if (!jni_module_find_create_java_namespace) {
