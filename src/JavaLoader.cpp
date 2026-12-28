@@ -102,11 +102,10 @@ PyObject* JavaLoader::create_module(PyObject* self, PyObject* args) {
     if (!qore_python_pgm) {
         return nullptr;
     }
+    if (load_jni_module(qore_python_pgm)) {
+        return nullptr;
+    }
     if (!jni_module_find_create_java_namespace) {
-        if (load_jni_module(qore_python_pgm)) {
-            return nullptr;
-        }
-
         jni_module_find_create_java_namespace = (jni_module_find_create_java_namespace_t)dlsym(RTLD_DEFAULT,
             "jni_module_find_create_java_namespace");
         if (!jni_module_find_create_java_namespace) {
@@ -137,6 +136,9 @@ PyObject* JavaLoader::create_module(PyObject* self, PyObject* args) {
     }
     if (strcmp(name_str, "java") && strncmp(name_str, "java.", 5)) {
         PyErr_Format(PyExc_ImportError, "JavaLoader.create_module(): module '%s' is not a Java module", name_str);
+        return nullptr;
+    }
+    if (qore_python_pgm->checkImport(name_str)) {
         return nullptr;
     }
     QoreString mname(name_str);

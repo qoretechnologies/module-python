@@ -51,6 +51,7 @@ public:
         CLASS,
         HASHDECL,
         ENUM,
+        NAMESPACE,
     };
 
     //! creates a handle of a declaration
@@ -77,6 +78,12 @@ public:
     DLLLOCAL bool isValid() const {
         return valid.load(std::memory_order_acquire);
     }
+
+    //! ends the use of the Python type that has the handle, when the program of the type is deleted
+    /** The handle belongs to one Python type.  The declaration can still exist: its Program is deleted later, or it has
+        none.  Uses in progress are not waited for: invalidate() does this before the declaration is freed
+    */
+    DLLLOCAL void endType();
 
     //! returns the declaration
     DLLLOCAL const void* getDecl() const {

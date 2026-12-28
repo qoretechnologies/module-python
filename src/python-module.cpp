@@ -124,12 +124,16 @@ static mcmap_t mcmap = {
 };
 
 static bool python_needs_shutdown = false;
+//! true in the thread that initialized Python; a thread ID would not do, as the ID of an ended thread is used again
+static thread_local bool python_init_thread = false;
 static bool python_initialized = false;
 bool python_shutdown = false;
 bool qore_python_exiting = false;
 bool python_fork_lost = false;
 
 thread_local PyThreadState* python_fork_protocol_tstate = nullptr;
+
+static void qore_python_forget_deleted_thread_states();
 
 namespace {
 // set on the thread calling fork() while Python's fork protocol runs for it: from PyOS_BeforeFork(), called by
@@ -293,8 +297,11 @@ static PyObject* qore_python_at_fork_after_in_parent(PyObject*, PyObject*) {
     Py_RETURN_NONE;
 }
 
+// also corrects the records of the module: Python has deleted all thread states of the main interpreter but the
+// attached one
 static PyObject* qore_python_at_fork_after_in_child(PyObject*, PyObject*) {
     python_fork_protocol_running = false;
+    qore_python_forget_deleted_thread_states();
     Py_RETURN_NONE;
 }
 
@@ -889,6 +896,10 @@ static void python_program_cleanup(QoreProgram* pgm) {
     QorePythonDeclHandle::invalidate(pgm);
 }
 
+bool qore_python_is_host() {
+    return !python_initialized;
+}
+
 static QoreStringNode* python_module_init_intern(bool repeat) {
     qore_register_program_cleanup_callback(python_program_cleanup);
     if (!PNS) {
@@ -941,6 +952,7 @@ static QoreStringNode* python_module_init_intern(bool repeat) {
         python_needs_shutdown = true;
 #endif
         python_initialized = true;
+        python_init_thread = true;
         //printd(5, "python_module_init() Python initialized\n");
     }
 
@@ -1186,7 +1198,7 @@ static QorePythonProgram* python_ensure_program(QoreProgram* pgm, ExceptionSink*
                 ~CreationGuard() { creating = false; }
             } guard;
             QoreNamespace* pyns = python_get_program_namespace(pgm);
-            pypgm = new QorePythonProgram(pgm, pyns, xsink);
+            pypgm = new QorePythonProgram(pgm, pyns, xsink, QorePythonProgram::mayUseMainInterpreter(pgm));
             // Even on initialization failure the Program owns the interpreter for cleanup.
             pgm->setExternalData(QORE_PYTHON_MODULE_NAME, pypgm);
             if (add_feature) {
@@ -1213,10 +1225,9 @@ static void python_module_ns_init(QoreNamespace* rns, QoreNamespace* qns, Except
 
 #ifndef Py_GIL_DISABLED
 #if PY_VERSION_HEX < 0x030C0000
-    // In Python 3.12+, PyGILState_Check() behavior changed - it returns 1 even after
-    // releasing the GIL because PyEval_ReleaseThread doesn't clear the TSS.
-    // In Python 3.13+, sub-interpreters also affect this behavior.
-    assert(!python_initialized || !PyGILState_Check());
+    // PyGILState_Check() cannot be used: with Python 3.11, it returns 1 in every thread while another thread creates an
+    // interpreter (see _QORE_PYTHON_REENABLE_GIL_CHECK)
+    assert(!python_initialized || !_qore_PyCeval_GetGilLockedStatus());
 #endif
     // haveGil() uses our own tracking which should be accurate
     assert(!python_initialized || !QorePythonProgram::haveGil());
@@ -1226,6 +1237,7 @@ static void python_module_ns_init(QoreNamespace* rns, QoreNamespace* qns, Except
 static void python_module_delete() {
     qore_deregister_program_cleanup_callback(python_program_cleanup);
     qore_python_stop_gil_switch();
+    QorePythonProgram::runMainExitFunctions();
     if (qore_python_pgm) {
 #ifdef _QORE_HAS_PROGRAM_EXTERNAL_DATA_EX
         // the module's deletion has no ExceptionSink: the sink reports errors as unhandled exceptions
@@ -1242,6 +1254,20 @@ static void python_module_delete() {
     }
     python_module_shutdown();
     python_unwrap_environment_exec_slots();
+    // The thread keeps the GIL if Python is not finalized, so that no thread that Python code started runs while the
+    // process exits.  C++ libraries that were loaded in the main interpreter can need the GIL in the process's exit
+    // handlers (ex: static objects of PyTorch that release Python objects): they get it if they run in this thread,
+    // but not if another thread runs them, as in a JVM, whose shutdown hook deletes the module in a thread that then
+    // ends; the GIL is released there
+    if (python_initialized && !python_fork_lost && Py_IsInitialized() && QorePythonProgram::wasMainInterpreterUsed()
+        && !python_init_thread) {
+#ifdef Py_GIL_DISABLED
+        // there is no GIL; an attached state would block the threads that stop all others (ex: garbage collection)
+        PyEval_SaveThread();
+#else
+        qore_python_release_context();
+#endif
+    }
 #ifdef QORE_PYTHON_HAVE_FORK_GIL_CHECK
     qore_unregister_fork_handler(python_gil_fork_reg);
     python_gil_fork_reg = nullptr;
@@ -1665,6 +1691,10 @@ QorePythonHelper::QorePythonHelper(const QorePythonProgram* pypgm, ExceptionSink
     if (xsink) {
         if (python_fork_lost) {
             qore_python_raise_fork_error(xsink);
+        } else if (!old_state.valid && new_pypgm->isMainInterpreterRefused()) {
+            xsink->raiseException("PYTHON-ERROR", "a restricted Program cannot use the main interpreter "
+                "(QORE_PYTHON_MAIN_INTERPRETER): restrict the Program or set its sandbox manager first, then load the "
+                "python module, so that the Program gets an interpreter of its own");
         } else if (wasInterrupted()) {
             xsink->raiseException("PROGRAM-INTERRUPTED",
                 "program execution was interrupted while acquiring the Python GIL");
@@ -1823,6 +1853,55 @@ thread_local PyThreadState* python_idle_tstate = nullptr;
 }
 #endif
 
+static void qore_python_forget_deleted_thread_states() {
+    PyThreadState* attached = qore_python_attached_thread_state();
+    assert(attached);
+    if (attached->interp != PyInterpreterState_Main()) {
+        return;
+    }
+#if !defined(Py_GIL_DISABLED) && PY_VERSION_HEX >= 0x030C0000
+    if (python_idle_tstate != attached) {
+        python_idle_tstate = nullptr;
+    }
+#endif
+    QorePythonProgram::forgetDeletedThreadStates();
+    if (mainThreadState != attached) {
+        mainThreadState = PyThreadState_New(PyInterpreterState_Main());
+        if (!mainThreadState) {
+            // no memory: Python cannot be used in the child
+            python_fork_lost = true;
+            python_shutdown = true;
+        }
+    }
+}
+
+#if !defined(Py_GIL_DISABLED) && PY_VERSION_HEX >= 0x030C0000
+QorePythonIdleGilHelper::QorePythonIdleGilHelper() {
+    if (qore_python_attached_thread_state()) {
+        return;
+    }
+    if (!python_idle_tstate) {
+        python_idle_tstate = PyThreadState_New(PyInterpreterState_Main());
+        if (!python_idle_tstate) {
+            held = false;
+            return;
+        }
+    }
+    QorePythonGilWait gil_wait(python_idle_tstate);
+    PyEval_RestoreThread(python_idle_tstate);
+    taken = true;
+}
+
+QorePythonIdleGilHelper::~QorePythonIdleGilHelper() {
+    if (taken) {
+        PyEval_SaveThread();
+        // with Python 3.12, a thread without tracking whose idle state is bound to it looks like a thread that Python
+        // created and that holds the GIL (see _qore_check_python_created_thread_gil())
+        _qore_PyGILState_SetThisThreadState(nullptr);
+    }
+}
+#endif
+
 #ifndef Py_GIL_DISABLED
 void qore_python_release_context() {
 #if PY_VERSION_HEX >= 0x030C0000
@@ -1836,7 +1915,10 @@ void qore_python_release_context() {
     // thread-local variable.  Previously the shared main thread state was bound to every thread that released the
     // GIL here, and its flag was cleared by threads that did not hold the GIL.
     PyThreadState* tstate = PyThreadState_Get();
-    if (tstate == mainThreadState || qore_python_get_interpreter(tstate) != PyInterpreterState_Main()) {
+    // the states of a program that uses the main interpreter are deleted with the program, while other threads that
+    // used it can still have theirs bound
+    if (tstate == mainThreadState || qore_python_get_interpreter(tstate) != PyInterpreterState_Main()
+        || QorePythonProgram::isMainProgramState(tstate)) {
         if (!python_idle_tstate) {
             python_idle_tstate = PyThreadState_New(PyInterpreterState_Main());
         }

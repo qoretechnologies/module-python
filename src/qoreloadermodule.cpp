@@ -386,7 +386,7 @@ void qpy_deregister(QorePythonProgram* p) {
     if (!qore_needs_shutdown) {
         return;
     }
-    printd(5, "qpy_deregister() p: %p\n", p, qore_needs_shutdown);
+    printd(5, "qpy_deregister() p: %p qore_needs_shutdown: %d\n", p, qore_needs_shutdown);
     AutoLocker al(qpy_lock);
     qpy_pgm_set_t::iterator i = qpy_pgm_set.find(p);
     if (i != qpy_pgm_set.end()) {
@@ -842,18 +842,14 @@ int load_jni_module(QorePythonProgram* qore_python_pgm) {
         "use a GIL-enabled Python build for Java integration");
     return -1;
 #else
-    static bool jni_loaded = false;
-
-    if (!jni_loaded) {
-        QoreProgram* qpgm = qore_python_pgm->getQoreProgram();
-        ExceptionSink xsink;
-        if (ModuleManager::runTimeLoadModule("jni", qpgm, &xsink)) {
-            qore_python_pgm->raisePythonException(xsink);
-            return -1;
-        }
-        printd(5, "load_jni_module() 'jni' module loaded\n");
-        jni_loaded = true;
+    // each Program needs the module's namespaces; loading it again into a Program that has it does nothing
+    QoreProgram* qpgm = qore_python_pgm->getQoreProgram();
+    ExceptionSink xsink;
+    if (ModuleManager::runTimeLoadModule("jni", qpgm, &xsink)) {
+        qore_python_pgm->raisePythonException(xsink);
+        return -1;
     }
+    printd(5, "load_jni_module() 'jni' module loaded\n");
     return 0;
 #endif
 }
@@ -862,10 +858,10 @@ int do_jni_module_import(QorePythonProgram* qore_python_pgm, const char* name_st
     typedef int (*jni_module_import_t)(ExceptionSink* xsink, QoreProgram* pgm, const char* import);
     static jni_module_import_t jni_module_import = nullptr;
 
+    if (load_jni_module(qore_python_pgm)) {
+        return -1;
+    }
     if (!jni_module_import) {
-        if (load_jni_module(qore_python_pgm)) {
-            return -1;
-        }
         jni_module_import = (jni_module_import_t)dlsym(RTLD_DEFAULT, "jni_module_import");
         if (!jni_module_import) {
             PyErr_SetString(PyExc_ValueError, "cannot find required symbol 'jni_module_import'");

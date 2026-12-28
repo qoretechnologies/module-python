@@ -293,6 +293,9 @@ PythonQoreClass::PythonQoreClass(QorePythonProgram* pypgm, const char* module_na
     if (!qore_class || PyDict_SetItemString(py_type->tp_dict, QCLASS_KEY, *qore_class) < 0) {
         PyErr_Clear();
     }
+    // Python caches the results of attribute lookups in types, also failed ones: attributes can have been looked up in
+    // the type while it was populated (ex: a constant of the class is an object of the class)
+    PyType_Modified(py_type);
 }
 
 PythonQoreClass::~PythonQoreClass() {
@@ -314,18 +317,44 @@ void PythonQoreClass::release() {
 }
 
 void PythonQoreClass::clearMethods() {
+    // a Python type extended in Qore has no methods of this class
+    if (!handle) {
+        return;
+    }
+    // Python code can use the type after this: in the main interpreter, which is not ended with the program, the next
+    // program can use objects, classes and subclasses that this one left in a module.  The type keeps its handle, so
+    // that such a use raises the exception for a deleted Program, also for a class that has no Program (ex: a class of
+    // the Qore library), whose handle is not invalidated otherwise
+    handle->endType();
+    if (!py_type || !py_type->tp_dict) {
+        return;
+    }
     // Remove bridge entry points while the type's interpreter is still valid.
     // Any bound functions that survive retain their own capsule-owned definitions.
-    if (py_type && py_type->tp_dict) {
-        // Remove all method objects we added; the Qore class may already have been freed with its Program, so its
-        // method names are not used
-        for (const std::string& meth_name : meth_names) {
-            PyDict_DelItemString(py_type->tp_dict, meth_name.c_str());
-            PyErr_Clear();  // Ignore errors if key doesn't exist
+    // The Qore class may already have been freed with its Program, so its method names are not used.
+    // Python's method cache has borrowed references to the attributes found in the type and its subclasses: the
+    // methods are kept until the cache has been invalidated, as it would refer to freed objects otherwise
+    std::vector<QorePythonReferenceHolder> methods;
+    methods.reserve(meth_names.size());
+    for (const std::string& meth_name : meth_names) {
+        // returns a borrowed reference
+        PyObject* meth = PyDict_GetItemString(py_type->tp_dict, meth_name.c_str());
+        if (!meth) {
+            continue;
         }
-        // Also remove the Qore class capsule
-        PyDict_DelItemString(py_type->tp_dict, QCLASS_KEY);
-        PyErr_Clear();
+        Py_INCREF(meth);
+        methods.emplace_back(meth);
+        if (PyDict_DelItemString(py_type->tp_dict, meth_name.c_str()) < 0) {
+            PyErr_Clear();
+        }
+    }
+    meth_names.clear();
+    PyType_Modified(py_type);
+}
+
+void PythonQoreClass::clearSelfReference(PyObject* obj) {
+    if (PyQoreObject_Check(obj)) {
+        reinterpret_cast<PyQoreObject*>(obj)->qobj_refs_self = false;
     }
 }
 
@@ -688,6 +717,15 @@ void PythonQoreClass::deregisterProxy(PyQoreObject* self) {
         qore_python_get_interpreter(PyThreadState_Get()), self->qobj));
     if (i != proxy_map.end() && i->second == self) {
         proxy_map.erase(i);
+    }
+}
+
+void PythonQoreClass::forgetProxies(PyInterpreterState* interp) {
+    AutoLocker al(qpy_proxy_lock);
+    // deregisterProxy() ignores an object that is not in the map
+    proxy_map_t::iterator i = proxy_map.lower_bound(proxy_map_t::key_type(interp, nullptr));
+    while (i != proxy_map.end() && i->first.first == interp) {
+        i = proxy_map.erase(i);
     }
 }
 
@@ -1391,6 +1429,16 @@ PyObject* PythonQoreClass::py_dir(PyObject* /* unused */, PyObject* self) {
     if (!qeh.check()) {
         return nullptr;
     }
+    // the Qore class is not freed while the members are listed; dir() gives only the Python attributes of an object
+    // whose class cannot be used any more
+    QorePythonDeclHandle* cls_handle = findQoreClass(self);
+    if (!cls_handle) {
+        return nullptr;
+    }
+    QorePythonDeclUse use(cls_handle);
+    if (!use) {
+        return rv.release();
+    }
     // the public members of the Qore object
     ExceptionSink xsink;
     ReferenceHolder<QoreListNode> members(&xsink);
@@ -1398,6 +1446,7 @@ PyObject* PythonQoreClass::py_dir(PyObject* /* unused */, PyObject* self) {
         QorePythonReleaseGilHelper prgh;
         members = obj->getMemberList(&xsink);
     }
+    use.end();
     QorePythonProgram* qore_python_pgm = QorePythonProgram::getContextOrRaisePython();
     if (!qore_python_pgm) {
         // the Python exception raised replaces any Qore exception, which is released without the GIL, as releasing it

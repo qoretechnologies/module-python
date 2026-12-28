@@ -200,15 +200,21 @@ void QorePythonDeclHandle::invalidate(QoreProgram* pgm) {
     }
 }
 
+void QorePythonDeclHandle::endType() {
+    AutoLocker al(get_registry().lck);
+    valid.store(false, std::memory_order_release);
+}
+
 void QorePythonDeclHandle::raiseDeleted() const {
     const char* kind_str = "declaration";
     switch (kind) {
         case CLASS: kind_str = "class"; break;
         case HASHDECL: kind_str = "hashdecl"; break;
         case ENUM: kind_str = "enum"; break;
+        case NAMESPACE: kind_str = "namespace"; break;
     }
-    PyErr_Format(PyExc_RuntimeError, "Qore %s '%s' cannot be used: the Qore Program that declared it has been deleted",
-        kind_str, name.c_str());
+    PyErr_Format(PyExc_RuntimeError, "Qore %s '%s' cannot be used: the owning Qore Program has been deleted", kind_str,
+        name.c_str());
 }
 
 PyObject* QorePythonDeclHandle::newCapsule(const std::shared_ptr<QorePythonDeclHandle>& handle) {

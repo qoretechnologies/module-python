@@ -34,6 +34,10 @@ p.issueModuleCmd("python", "import math");
 
     If the module defines \c __all__ (a list or another sequence of names), only the names in it are imported.
 
+    When a whole module is imported, a symbol that cannot be converted to %Qore is left out, as is a module in a
+    package whose symbols cannot be listed (ex: a proxy for a module that is not installed) or whose import fails when
+    it is first used.  An import that names such a symbol raises an exception.
+
     Automatically imported classes are created below \c Python in the namespace of their defining module
     (\c __module__), including base classes and classes re-exported by another module. For example, importing
     \c os creates \c Python::os::_Environ with the parent \c Python::collections::abc::MutableMapping; it does
@@ -45,6 +49,78 @@ p.issueModuleCmd("python", "import math");
     The methods of a %Python class whose names have a special meaning in %Qore classes (\c constructor,
     \c destructor, \c copy, \c methodGate, \c memberGate and \c memberNotification) are imported with a \c _
     prefix: ex: the \c copy() method of a %Python class is \c _copy() in %Qore.
+
+    @section python_main_interpreter Libraries That Need the Main Interpreter
+
+    The %Python code of each %Program runs in a %Python subinterpreter of its own.  Many %Python libraries with native
+    code do not support subinterpreters, for example TensorFlow, PyTorch, pandas, SciPy, scikit-learn and XGBoost.
+    Importing such a library, or a part of it that is loaded when it is first used, may fail with
+    \c builtins.ImportError ("failed to import from subinterpreter due to exception"): %Python 3.13 and later run the
+    initialization of many native modules in the main interpreter first, where it conflicts with the copies of other
+    native modules, such as NumPy, that are already loaded in the subinterpreter.
+
+    Set the environment variable \c QORE_PYTHON_MAIN_INTERPRETER to \c 1 to run the %Python code of a %Program in the
+    main interpreter of the process, where these libraries work:
+    @verbatim
+QORE_PYTHON_MAIN_INTERPRETER=1 qore my-program.qr
+    @endverbatim
+
+    The variable has the same effect if the %Python code is imported by another language through %Qore, such as a Java
+    or Kotlin program that imports \c pythonmod classes, and when such a program is compiled with \c qjavac or
+    \c qkotlinc, which import the %Python module as well.
+
+    The variable is read when a %Program gets its %Python program, normally when it loads the \c python module; a
+    %Program keeps the interpreter that it got.  @ref Python::PythonProgram::isMainInterpreter()
+    "PythonProgram::isMainInterpreter()" returns @ref Qore::True "True" in a %Program that uses the main interpreter.
+
+    <b>Which %Program gets it</b>\n
+    One %Program at a time uses the main interpreter: the first one that loads the \c python module while no other
+    %Program uses it, including the %Program of a %Qore module that uses %Python.  All others get subinterpreters, as
+    without the variable:
+    - %Programs that load the module while the main interpreter is in use
+    - child %Programs that inherit the module from their parent
+    - @ref Python::PythonProgram "PythonProgram" objects
+    - %Programs restricted with @ref Qore::PO_NO_UNCONTROLLED_APIS "PO_NO_UNCONTROLLED_APIS", %Programs with a sandbox
+      manager, and %Programs that sandboxed code creates
+    - all %Programs in a process that %Python hosts (\c import \c qoreloader): the main interpreter belongs to the
+      %Python program there
+
+    Restrict a %Program first, then load the module: if a sandbox manager or
+    @ref Qore::PO_NO_UNCONTROLLED_APIS "PO_NO_UNCONTROLLED_APIS" is set for a %Program that already uses the main
+    interpreter, all further calls from the %Program to %Python raise \c PYTHON-ERROR ("a restricted Program cannot use
+    the main interpreter").
+
+    When the variable is set, the subinterpreters of the other %Programs refuse native libraries that do not declare
+    support for subinterpreters: importing one raises \c builtins.ImportError ("module ... does not support loading in
+    subinterpreters"), as it could otherwise damage the same library in the main interpreter.  If another %Program has
+    the main interpreter then, the description of this exception in %Qore, which can be chained to the one that a library
+    raises for it, says so and names the variable; creating the %Program raises no exception.
+
+    @warning %Python 3.11 has no such check: do not import a library that needs the main interpreter in another
+    %Program there.
+
+    <b>Differences from a subinterpreter</b>\n
+    The main interpreter exists until the process ends, so when the %Program is deleted:
+    - the %Python modules that it loaded stay loaded, with their state, and the next %Program that uses the main
+      interpreter gets them; it does not get the global variables of the earlier %Program or the %Python modules made
+      for its %Qore namespaces
+    - the state of the interpreter and of the process that the %Python code changed also stays for the next %Program:
+      \c sys.path, \c sys.argv, \c sys.excepthook, names added to \c builtins, \c os.environ, and signal handlers set
+      with \c signal.signal(); such a handler runs in the %Program that has the main interpreter when the signal
+      arrives, and an exception that it raises is raised in that %Program's code
+    - %Qore functions, classes, methods and objects that %Python code left in a module, or that a signal handler or a
+      thread uses, cannot be used by the next %Program: this raises \c RuntimeError ("the owning Qore Program has been
+      deleted"), or \c AttributeError for the methods of a class that are looked up in the class itself; an object
+      that is released later cannot run its %Qore destructor, as for all objects that exist longer than their %Program
+    - \c sys.stdout and \c sys.stderr are flushed; functions registered with \c atexit run when the process ends, when
+      no %Program exists any more, so they cannot call %Qore code
+    - the deletion does not wait for threads that %Python code started; they continue to run until the process ends,
+      with the %Python modules that the next %Program uses, and cannot import \c qore or \c java modules any more; a
+      thread that such a thread starts later belongs to the %Program that has the main interpreter then
+
+    \c os.fork() is allowed in the main interpreter, but the child process crashes if any subinterpreter exists (a
+    %Python restriction).  Otherwise the child, in which only the calling thread exists, can use %Python in the same
+    %Program and in new threads and %Programs.
 
     @section python_classes_in_qore Python Classes in Qore
 

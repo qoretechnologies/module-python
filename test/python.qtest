@@ -4165,7 +4165,7 @@ ChildClass sub get_object() {
 
         # the Program has been deleted
         string err = "builtins.RuntimeError";
-        string desc = "the Qore Program that declared it has been deleted";
+        string desc = "the owning Qore Program has been deleted";
         assertThrows(err, "Qore hashdecl 'ChildHash' cannot be used: " + desc, \pp.callFunction(), "make_hash");
         assertThrows(err, "Qore hashdecl 'ChildHash' cannot be used: " + desc, \pp.callFunction(), "get_hash");
         assertThrows(err, "Qore enum 'ChildEnum' cannot be used: " + desc, \pp.callFunction(), "get_enum");
@@ -4999,7 +4999,7 @@ def clear():
                 "typed-members-child");
             p3.callFunction("save", child.callFunction("make"));
         }
-        assertRegex("the Qore Program that declared it has been deleted", p3.callFunction("remove"));
+        assertRegex("the owning Qore Program has been deleted", p3.callFunction("remove"));
         p3.callFunction("clear");
     }
 
