@@ -33,6 +33,9 @@ p.issueModuleCmd("python", "import math");
     %Qore equivalents (\c True, \c False, \c None).
 
     If the module defines \c __all__ (a list or another sequence of names), only the names in it are imported.
+    If it is a package, a submodule named there that is not loaded yet is imported with it, as with
+    <tt>from package import *</tt> in %Python.  A name in \c __all__ that does not exist, or whose import fails (ex: a
+    submodule that needs a library that is not installed), is left out without an error; %Python raises an exception.
 
     When a whole module is imported, a symbol that cannot be converted to %Qore is left out, as is a module in a
     package whose symbols cannot be listed (ex: a proxy for a module that is not installed) or whose import fails when

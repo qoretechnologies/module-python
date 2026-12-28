@@ -1023,6 +1023,13 @@ protected:
     DLLLOCAL int checkImportSymbol(ExceptionSink* xsink, const char* module, PyObject* mod, bool is_package,
             const char* symbol, int filter, bool ignore_missing);
 
+    //! Imports a submodule that the package lists in __all__, if the package does not have it yet
+    /** As in Python's "from package import *", but a name that cannot be imported is left out
+
+        @return 0 for OK, also if the name cannot be imported, -1 if the import must end
+    */
+    DLLLOCAL int importListedSubmodule(ExceptionSink* xsink, PyObject* package, const char* symbol);
+
     //! Import the given symbol into the Qore program object
     /** @param named true if the import names the symbol; false if all symbols of a module are imported: a value that
         has no Qore equivalent is then left out instead of failing the import
