@@ -701,10 +701,12 @@ public:
 #if PY_VERSION_HEX >= 0x030D0000
             // Python 3.13+: PyGILState_Ensure/Release for cleanup, unless the bound state is attached
             if (Py_IsInitialized()) {
-                // the thread runs with its bound state attached (it holds the GIL or, in free-threaded builds, is
-                // attached): PyGILState_Ensure() would only count the use of the state
-                PyThreadState* attached = PyThreadState_GetUnchecked();
-                if (attached && attached == PyGILState_GetThisThreadState()) {
+                // the thread runs with a state attached (it holds the GIL or, in free-threaded builds, is attached), which
+                // is all that is needed.  The state can be another one than the state bound to the thread: in
+                // free-threaded builds, attaching the main thread state, which is bound to another thread, does not
+                // bind it; PyGILState_Ensure() would then attach the bound state, or a new one, in addition, which
+                // ends the process ("_PyThreadState_Attach: non-NULL old thread state")
+                if (PyThreadState_GetUnchecked()) {
                     py_deref();
                     obj = nullptr;
                     return;
