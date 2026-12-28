@@ -4,7 +4,7 @@
 set -e
 set -x
 
-ENV_FILE=/tmp/env.sh
+ENV_FILE=${ENV_FILE:-/tmp/env.sh}
 
 . ${ENV_FILE}
 
@@ -31,7 +31,7 @@ export MAKE_JOBS=4
 PYTHON=python3
 if [ -n "${PYTHON_SRC_VERSION}" ]; then
     echo && echo "-- building CPython ${PYTHON_SRC_VERSION} ${PYTHON_SRC_CONFIGURE} --"
-    PYTHON_PREFIX=/opt/cpython
+    PYTHON_PREFIX=${PYTHON_PREFIX:-/opt/cpython}
     ${MODULE_SRC_DIR}/test/docker_test/install-cpython.sh "${PYTHON_SRC_VERSION}" "${PYTHON_SRC_SHA256}" \
         ${PYTHON_PREFIX} ${PYTHON_SRC_CONFIGURE}
     PYTHON=${PYTHON_PREFIX}/bin/python3
@@ -73,9 +73,9 @@ PYTHONPATH="$PWD" ${PYTHON} -B -W error ../test/standalone-fork.py
 PYTHONPATH="$PWD" ${PYTHON} -B -W error ../test/standalone-exit.py
 PYTHONPATH="$PWD" ${PYTHON} -B -W error ../test/standalone-loader.py
 
-# add Qore user and group
-groupadd -o -g ${QORE_GID} qore
-useradd -o -m -d /home/qore -u ${QORE_UID} -g ${QORE_GID} qore
+# add Qore user and group, if test-ubuntu-python-versions.sh has not tested another Python version before
+getent group qore || groupadd -o -g ${QORE_GID} qore
+getent passwd qore || useradd -o -m -d /home/qore -u ${QORE_UID} -g ${QORE_GID} qore
 
 # own everything by the qore user
 chown -R qore:qore ${MODULE_SRC_DIR}

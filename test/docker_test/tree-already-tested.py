@@ -23,8 +23,8 @@ from squash_head import squash_head
 
 # Every job of the test stage of module-tests.yml: a pipeline is evidence for the tree only
 # when all of them passed (test_tree_tested.py checks that this set matches the CI config).
-REQUIRED_JOBS = frozenset(("test-ubuntu", "test-ubuntu-python3.11", "test-ubuntu-python3.15",
-                           "test-ubuntu-python3.15t", "test-ubuntu-python3.16", "test-alpine"))
+REQUIRED_JOBS = frozenset(("test-ubuntu", "test-ubuntu-python3.11-3.13",
+                           "test-ubuntu-python3.15", "test-ubuntu-python3.15t", "test-ubuntu-python3.16", "test-alpine"))
 
 
 class EvidenceUnavailable(Exception):

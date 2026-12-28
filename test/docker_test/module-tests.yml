@@ -61,11 +61,13 @@ tree-already-tested:
 
 .test-ubuntu:
   stage: test
+  variables:
+    TEST_SCRIPT: test/docker_test/test-ubuntu.sh
   needs: [{job: tree-already-tested, optional: true}]
   image: $CI_REGISTRY/infrastructure/qore-test-base/qore-test-base:develop
   script:
     - |
-        if python3 test/test_tree_tested.py && test/docker_test/test-ubuntu.sh; then
+        if python3 test/test_tree_tested.py && python3 test/test_python_versions_script.py && $TEST_SCRIPT; then
           github_status success "${REPO_NAME}/${CI_JOB_NAME}" "${CI_JOB_URL}"
           exit 0
         else
@@ -77,13 +79,20 @@ test-ubuntu:
   extends: .test-ubuntu
 
 # Python versions that the images do not provide: test/docker_test/test-ubuntu.sh builds CPython from the python.org
-# source release (version and SHA-256 of Python-<version>.tar.xz) before building and testing the module; 3.11 is the
-# minimum supported version
-test-ubuntu-python3.11:
+# source release (version and SHA-256 of Python-<version>.tar.xz) before building and testing the module
+
+# the versions before the one of the image, one after the other in one job, which prints a result for each and fails if
+# any fails; 3.11 is the minimum supported version.  The time limit is the sum of the limits of the versions (15 minutes
+# each, see the script; a version took 2 to 7 minutes in earlier jobs) and a reserve
+test-ubuntu-python3.11-3.13:
   extends: .test-ubuntu
+  timeout: 50m
   variables:
-    PYTHON_SRC_VERSION: "3.11.17"
-    PYTHON_SRC_SHA256: "bfb74ad39efae27cda510f134ab408e00f9992c56851cfc0b1cdb5646da11599"
+    TEST_SCRIPT: >-
+      test/docker_test/test-ubuntu-python-versions.sh
+      3.11.17:bfb74ad39efae27cda510f134ab408e00f9992c56851cfc0b1cdb5646da11599
+      3.12.16:b5796915dc45ff745cfb4e990a7e7c93d6f546328a102ce31448d69ebc37575c
+      3.13.18:abb0102e6d4ae027509bcb82327d9dd85515b44a3ba8ad538cfc5e9847029f68
 
 test-ubuntu-python3.15:
   extends: .test-ubuntu
