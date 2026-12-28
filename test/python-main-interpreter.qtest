@@ -49,6 +49,7 @@ auto sub call2(string f) { return PythonProgram::evalExpression(f)(argv[0], argv
         addTestCase("a Program restricted before or after the module is loaded", \lateRestrictionTest());
         addTestCase("Qore threads", \threadTest());
         addTestCase("a thread that uses two Programs in turn", \threadReuseTest());
+        addTestCase("calls while other threads and Programs end", \threadStateTest());
         addTestCase("Python threads", \pythonThreadTest());
         addTestCase("a Python thread that outlives its Program", \oldThreadTest());
         addTestCase("deletion while a Python call runs", \deleteInUseTest());
@@ -367,6 +368,43 @@ auto sub call2(string f) { return PythonProgram::evalExpression(f)(argv[0], argv
             assertEq((True, 45), result.get());
             assertEq("released", result.get());
             delete p;
+        }
+    }
+
+    # a call finds the state of its thread while other threads end and other interpreters are created and deleted: the
+    # list of the thread states was searched without the GIL while another thread freed a state in it
+    threadStateTest() {
+        Program p = program("1", "int sub calls(int n) { int rv = 0; for (int i = 0; i < n; ++i) { "
+            "rv += PythonProgram::evalExpression('1'); } return rv; }\n"
+            "int sub in_python_thread(int n) { return PythonProgram::evalExpression('in_thread')(int sub () { "
+            "return calls(n); }); }");
+        assertTrue(p.callFunction("is_main"));
+        p.callFunction("keep", "import threading\ndef in_thread(f):\n    rv = []\n"
+            "    t = threading.Thread(target = lambda: rv.extend([f(), f()]))\n    t.start()\n    t.join()\n"
+            "    return sum(rv)");
+        int threads = 6;
+        int rounds = 40;
+        Queue q();
+        for (int i = 0; i < threads; ++i) {
+            background sub () {
+                try {
+                    int sum = 0;
+                    for (int j = 0; j < rounds; ++j) {
+                        {
+                            Program other = program();
+                            sum += other.callFunction("expr", "1");
+                        }
+                        sum += p.callFunction("calls", 300);
+                        sum += p.callFunction("in_python_thread", 5);
+                    }
+                    q.push(sum);
+                } catch (hash<ExceptionInfo> ex) {
+                    q.push(ex.err + ": " + ex.desc);
+                }
+            }();
+        }
+        for (int i = 0; i < threads; ++i) {
+            assertEq(rounds * 311, q.get());
         }
     }
 
@@ -836,5 +874,9 @@ auto sub give(string e) { return PythonProgram::evalExpression(e); }
             "status = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])\");\n"
             "printf(\"status: %d\\n\", PythonProgram::evalExpression(\"status\"));\n";
         assertEq("status: 7\n", run(tmp.path, "1", src));
+
+        # Python deletes thread states in the child that the module knows
+        assertEq("status: 15\n", backquote(sprintf("%s=1 qore %s 2>&1", EnvVar,
+            get_script_dir() + "python-main-interpreter-fork.q")));
     }
 }

@@ -180,6 +180,79 @@ void QorePythonProgram::purgeForkedThreadStatesIntern() {
     }
 }
 
+void QorePythonProgram::forgetDeletedThreadStates() {
+    AutoLocker al(py_thr_lck);
+    checkForkIntern();
+    PyInterpreterState* main_interp = PyInterpreterState_Main();
+    // the lists are short, as only the states of the forking thread are recorded, and nothing is allocated here
+    for (auto& i : py_thr_map) {
+        if (i.first->interpreter != main_interp) {
+            continue;
+        }
+        for (auto ti = i.second.begin(); ti != i.second.end();) {
+            if (isInThreadList(main_interp, ti->second.state)) {
+                ++ti;
+                continue;
+            }
+            auto gi = py_global_tid_map.find(ti->first);
+            if (gi != py_global_tid_map.end()) {
+                gi->second.erase(ti->second.state);
+                if (gi->second.empty()) {
+                    py_global_tid_map.erase(gi);
+                }
+            }
+            ti = i.second.erase(ti);
+        }
+        // includes the states of the threads of the parent, and of threads that ended before the fork
+        py_thr_set_t& owned = i.first->owned_thread_states;
+        for (auto si = owned.begin(); si != owned.end();) {
+            if (isInThreadList(main_interp, *si)) {
+                ++si;
+            } else {
+                si = owned.erase(si);
+            }
+        }
+    }
+}
+
+bool QorePythonProgram::isInThreadList(PyInterpreterState* interp, PyThreadState* state) {
+    for (PyThreadState* ts = PyInterpreterState_ThreadHead(interp); ts; ts = PyThreadState_Next(ts)) {
+        if (ts == state) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool QorePythonProgram::isCachedStateUsable(PyThreadState* python, bool owns_state) const {
+    // a state that the module created for the program is only deleted with the program's use of the interpreter, which
+    // waits for this thread; the main thread state is not deleted, and an attached state is in use
+    if (owns_state || python == mainThreadState
+#if PY_VERSION_HEX >= 0x030C0000
+        // with Python 3.11, this is the state of the thread that holds the GIL, which can be another thread
+        || python == qore_python_attached_thread_state()
+#endif
+        ) {
+        return python->thread_id == PyThread_get_thread_ident();
+    }
+    // the state of a thread that Python created is freed when the thread ends: it is only dereferenced once it is
+    // found in the interpreter's thread list.  States are removed from the list with the GIL held, so the GIL is
+    // needed for the search: a state in the list was freed during a search without it, which crashed
+#ifndef Py_GIL_DISABLED
+#if PY_VERSION_HEX >= 0x030C0000
+    QorePythonIdleGilHelper gil;
+    if (!gil) {
+        // no memory for a state to take the GIL with: the cached state is not used
+        return false;
+    }
+#else
+    // without a state to take the GIL with, the list is locked
+    QorePythonThreadListLockHelper list_lock;
+#endif
+#endif
+    return isInThreadList(interpreter, python) && python->thread_id == PyThread_get_thread_ident();
+}
+
 bool QorePythonProgram::hasOtherThreadStates(PyThreadState* finalizing) {
     for (PyThreadState* state = PyInterpreterState_ThreadHead(finalizing->interp); state;
             state = PyThreadState_Next(state)) {
@@ -2348,8 +2421,11 @@ QorePythonThreadInfo QorePythonProgram::setContext(bool check_interrupt) const {
         return {nullptr, nullptr, nullptr, nullptr, PyGILState_UNLOCKED, false};
     }
 
-    // Check if interpreter is still valid by verifying it's in the global list
-    {
+    // Check if interpreter is still valid by verifying it's in the global list.  The list is only searched for an
+    // interpreter that another object can end: another thread can free an interpreter in the list during the search.
+    // The main interpreter exists until Python is finalized, and the interpreter of a program that owns it until the
+    // program is deleted, which getAcquireThreadState() below checks
+    if (!owns_interpreter && interpreter != PyInterpreterState_Main()) {
         PyInterpreterState* interp = PyInterpreterState_Head();
         bool found = false;
         while (interp) {
@@ -2368,8 +2444,9 @@ QorePythonThreadInfo QorePythonProgram::setContext(bool check_interrupt) const {
 
     assert(interpreter);
     PyThreadState* python = nullptr;
+    bool owns_state = false;
     // another thread deletes the program: the interpreter cannot be used
-    if (!getAcquireThreadState(python)) {
+    if (!getAcquireThreadState(python, owns_state)) {
         return {nullptr, nullptr, nullptr, nullptr, PyGILState_UNLOCKED, false};
     }
 
@@ -2384,18 +2461,9 @@ QorePythonThreadInfo QorePythonProgram::setContext(bool check_interrupt) const {
     // the interpreter: "_PyThreadState_Attach: non-NULL old thread state", or critical sections of free-threaded
     // Python that are unlocked on the wrong state); a state belongs to the native thread that created it
     if (python) {
-        // the state is only dereferenced once it is found in the interpreter's thread list: the cached state of an
-        // ended thread can have been freed
-        bool found = false;
-        for (PyThreadState* ts = PyInterpreterState_ThreadHead(interpreter); ts; ts = PyThreadState_Next(ts)) {
-            if (ts == python) {
-                found = python->thread_id == PyThread_get_thread_ident();
-                break;
-            }
-        }
-        if (!found) {
-            printd(5, "QorePythonProgram::setContext() cached thread state %p not found in interpreter %p "
-                "thread list - will create new\n", python, interpreter);
+        if (!isCachedStateUsable(python, owns_state)) {
+            printd(5, "QorePythonProgram::setContext() cached thread state %p of interpreter %p cannot be used - "
+                "will create new\n", python, interpreter);
             // Remove this thread's entry from the cache - it's invalid
             {
                 int tid = q_gettid();
@@ -2429,9 +2497,13 @@ QorePythonThreadInfo QorePythonProgram::setContext(bool check_interrupt) const {
         PyThreadState* tss_tstate = PyGILState_GetThisThreadState();
         if (tss_tstate && tss_tstate != python) {
             // TSS has a thread state different from our cached/expected one
-            // Check if the TSS thread state's interpreter is valid
-            bool tss_interp_valid = false;
-            PyInterpreterState* interp = PyInterpreterState_Head();
+            // Check if the TSS thread state's interpreter is valid; the list of the interpreters is only searched if
+            // this is not known otherwise, as another thread can free an interpreter in the list during the search:
+            // an attached state is valid, and the state of a thread that does not hold the GIL is its idle state in
+            // the main interpreter
+            bool tss_interp_valid = tss_tstate == PyThreadState_GetUnchecked()
+                || tss_tstate->interp == PyInterpreterState_Main() || tss_tstate->interp == interpreter;
+            PyInterpreterState* interp = tss_interp_valid ? nullptr : PyInterpreterState_Head();
             while (interp) {
                 if (interp == tss_tstate->interp) {
                     tss_interp_valid = true;

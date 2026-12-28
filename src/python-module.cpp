@@ -133,6 +133,8 @@ bool python_fork_lost = false;
 
 thread_local PyThreadState* python_fork_protocol_tstate = nullptr;
 
+static void qore_python_forget_deleted_thread_states();
+
 namespace {
 // set on the thread calling fork() while Python's fork protocol runs for it: from PyOS_BeforeFork(), called by
 // os.fork() or by the prepare handler of the module for Qore's fork() called from Python code, until the end of
@@ -295,8 +297,11 @@ static PyObject* qore_python_at_fork_after_in_parent(PyObject*, PyObject*) {
     Py_RETURN_NONE;
 }
 
+// also corrects the records of the module: Python has deleted all thread states of the main interpreter but the
+// attached one
 static PyObject* qore_python_at_fork_after_in_child(PyObject*, PyObject*) {
     python_fork_protocol_running = false;
+    qore_python_forget_deleted_thread_states();
     Py_RETURN_NONE;
 }
 
@@ -1846,6 +1851,55 @@ namespace {
 // attached before the thread releases the GIL (see qore_python_release_context()); created on first use, and deleted
 // when the thread ends (see qore_python_delete_idle_thread_state())
 thread_local PyThreadState* python_idle_tstate = nullptr;
+}
+#endif
+
+static void qore_python_forget_deleted_thread_states() {
+    PyThreadState* attached = qore_python_attached_thread_state();
+    assert(attached);
+    if (attached->interp != PyInterpreterState_Main()) {
+        return;
+    }
+#if !defined(Py_GIL_DISABLED) && PY_VERSION_HEX >= 0x030C0000
+    if (python_idle_tstate != attached) {
+        python_idle_tstate = nullptr;
+    }
+#endif
+    QorePythonProgram::forgetDeletedThreadStates();
+    if (mainThreadState != attached) {
+        mainThreadState = PyThreadState_New(PyInterpreterState_Main());
+        if (!mainThreadState) {
+            // no memory: Python cannot be used in the child
+            python_fork_lost = true;
+            python_shutdown = true;
+        }
+    }
+}
+
+#if !defined(Py_GIL_DISABLED) && PY_VERSION_HEX >= 0x030C0000
+QorePythonIdleGilHelper::QorePythonIdleGilHelper() {
+    if (qore_python_attached_thread_state()) {
+        return;
+    }
+    if (!python_idle_tstate) {
+        python_idle_tstate = PyThreadState_New(PyInterpreterState_Main());
+        if (!python_idle_tstate) {
+            held = false;
+            return;
+        }
+    }
+    QorePythonGilWait gil_wait(python_idle_tstate);
+    PyEval_RestoreThread(python_idle_tstate);
+    taken = true;
+}
+
+QorePythonIdleGilHelper::~QorePythonIdleGilHelper() {
+    if (taken) {
+        PyEval_SaveThread();
+        // with Python 3.12, a thread without tracking whose idle state is bound to it looks like a thread that Python
+        // created and that holds the GIL (see _qore_check_python_created_thread_gil())
+        _qore_PyGILState_SetThisThreadState(nullptr);
+    }
 }
 #endif
 

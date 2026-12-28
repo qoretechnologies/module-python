@@ -519,10 +519,27 @@ of a deregistered thread to the next thread.  `pythonThreadCleanup()` (a Qore th
 entries of an ended thread; it skipped the cleanup when `py_thr_lck` was held by another thread (it used `trylock()`,
 for issue #4651: static process destruction, which it still detects with `q_libqore_exiting()`), so the next thread
 with the ID found the state of the ended thread, possibly the memory of the state of another running thread.
-`setContext()` also checks that a cached state belongs to the current native thread (`PyThreadState::thread_id`) and
-drops it otherwise, and debug builds assert that the state used belongs to the thread.  Test: `concurrent_rounds()` in
-`test/standalone-threads.py` (a stress test: the skipped cleanup depends on timing; it fails reliably with
-free-threaded Python without the fix).
+`setContext()` also checks that a cached state exists and belongs to the current native thread
+(`PyThreadState::thread_id`), and drops it otherwise (`isCachedStateUsable()`), and debug builds assert that the state
+used belongs to the thread. Test: `concurrent_rounds()` in `test/standalone-threads.py` (a stress test: the skipped
+cleanup depends on timing; it fails reliably with free-threaded Python without the fix).
+
+A state that the module created for the program (`owns_state`) exists as long as the program uses the interpreter, so
+it is used without a search.  Only the state of a thread that Python created, which is freed when that thread ends, is
+searched in the interpreter's list of states, and only with the GIL held (taken with the idle state of the thread if
+necessary; Python 3.11 locks the list instead): states are removed from the list with the GIL held, and a search
+without it followed the pointers of a state that another thread freed.  This crashed easily in the main interpreter,
+where every ending thread deletes its idle state.  The list of the interpreters has the same problem, as interpreters
+are freed without the GIL: it is not searched for the main interpreter or for the interpreter that a program owns.
+Free-threaded Python has no idle states and no public way to lock the list, which is searched without protection there
+for the threads that Python created.  Test: "calls while other threads and Programs end" in
+`test/python-main-interpreter.qtest`.
+
+`os.fork()` (possible in the main interpreter only) deletes in the child all states of the main interpreter but the
+attached one: the states recorded for the programs, the idle state of the thread and the main thread state.  The
+at-fork function of the module (`qore_python_at_fork_after_in_child()`), which Python calls directly afterwards with
+the GIL held, removes them from the module's records (`forgetDeletedThreadStates()`) and creates a new main thread
+state.  Test: `test/python-main-interpreter-fork.q`.
 
 ## Stale TSS Handling
 

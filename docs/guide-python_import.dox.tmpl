@@ -119,7 +119,8 @@ QORE_PYTHON_MAIN_INTERPRETER=1 qore my-program.qr
       thread that such a thread starts later belongs to the %Program that has the main interpreter then
 
     \c os.fork() is allowed in the main interpreter, but the child process crashes if any subinterpreter exists (a
-    %Python restriction).
+    %Python restriction).  Otherwise the child, in which only the calling thread exists, can use %Python in the same
+    %Program and in new threads and %Programs.
 
     @section python_classes_in_qore Python Classes in Qore
 

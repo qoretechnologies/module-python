@@ -299,6 +299,30 @@ DLLLOCAL void qore_python_release_context();
 //! deletes the idle thread state of the thread (see qore_python_release_context()); called when the thread ends,
 //! without the GIL
 DLLLOCAL void qore_python_delete_idle_thread_state();
+
+#if PY_VERSION_HEX >= 0x030C0000
+//! holds the GIL with the idle state of the thread, if the thread does not hold it already with any state
+class QorePythonIdleGilHelper {
+public:
+    DLLLOCAL QorePythonIdleGilHelper();
+
+    DLLLOCAL ~QorePythonIdleGilHelper();
+
+    //! false if the GIL could not be taken, as there is no memory for the idle state
+    DLLLOCAL operator bool() const {
+        return held;
+    }
+
+    QorePythonIdleGilHelper(const QorePythonIdleGilHelper&) = delete;
+    QorePythonIdleGilHelper& operator=(const QorePythonIdleGilHelper&) = delete;
+
+private:
+    //! the thread holds the GIL
+    bool held = true;
+    //! this object took the GIL
+    bool taken = false;
+};
+#endif
 #endif
 
 class QorePythonGilHelper {

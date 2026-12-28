@@ -716,6 +716,12 @@ public:
         return fork_generation;
     }
 
+    //! Forgets the thread states of the main interpreter that Python deleted in a child of its fork protocol
+    /** Python deletes all states of the main interpreter in the child but the one of the forking thread that is
+        attached; called with the GIL held by the only thread of the child (see qore_python_at_fork_after_in_child())
+    */
+    DLLLOCAL static void forgetDeletedThreadStates();
+
     //! Static initialization
     DLLLOCAL static int staticInit();
 
@@ -1271,12 +1277,12 @@ protected:
     //! the GIL must be held when this function is called
     DLLLOCAL int createInterpreter(QorePythonGilHelper& qpgh, ExceptionSink* xsink);
 
-    //! Returns the Python thread state for this interpreter
     //! Returns the cached Python thread state for this interpreter of the current thread, if any, and counts the use
     /** @param python the cached state, if any
+        @param owns_state set to true if the module created the cached state for this program
         @return false if another thread deletes the program (the use is not counted)
     */
-    DLLLOCAL bool getAcquireThreadState(PyThreadState*& python) const {
+    DLLLOCAL bool getAcquireThreadState(PyThreadState*& python, bool& owns_state) const {
         AutoLocker al(py_thr_lck);
         checkForkIntern();
         int tid = q_gettid();
@@ -1285,7 +1291,7 @@ protected:
         }
         ++pgm_thr_cnt;
         ++pgm_thr_uses[tid];
-        python = getThreadStateIntern();
+        python = getThreadStateIntern(&owns_state);
         return true;
     }
 
@@ -1317,8 +1323,23 @@ protected:
         return python;
     }
 
+    //! Returns true if the cached state of the current thread can be used: it exists and belongs to the thread
+    /** Called without locks and with the use of the program counted (see getAcquireThreadState()); can take the GIL
+
+        @param python the cached state
+        @param owns_state true if the module created the state for this program
+    */
+    DLLLOCAL bool isCachedStateUsable(PyThreadState* python, bool owns_state) const;
+
+    //! Returns true if the state is in the interpreter's list of thread states
+    /** The list must not change during the call: the GIL must be held (or the list locked, with Python 3.11)
+    */
+    DLLLOCAL static bool isInThreadList(PyInterpreterState* interp, PyThreadState* state);
+
     //! Returns the Python thread state for this interpreter; py_thr_lck must be held
-    DLLLOCAL PyThreadState* getThreadStateIntern() const {
+    /** @param owns_state if given, set to true if the module created the state for this program
+    */
+    DLLLOCAL PyThreadState* getThreadStateIntern(bool* owns_state = nullptr) const {
         py_thr_map_t::iterator i = py_thr_map.find(this);
         if (i == py_thr_map.end()) {
             return nullptr;
@@ -1327,7 +1348,13 @@ protected:
         py_tid_map_t::iterator ti = i->second.find(tid);
         //printd(5, "QorePythonProgram::getThreadState() this: %p found TID %d: %p\n", this, q_gettid(),
         //  ti == i->second.end() ? nullptr : ti->second);
-        return ti == i->second.end() ? nullptr : ti->second.state;
+        if (ti == i->second.end()) {
+            return nullptr;
+        }
+        if (owns_state) {
+            *owns_state = ti->second.owns_state;
+        }
+        return ti->second.state;
     }
 
     //! Creates a QoreProgram object owned by this object
