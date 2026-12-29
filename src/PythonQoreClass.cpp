@@ -1160,12 +1160,9 @@ int PythonQoreClass::newQoreObject(ExceptionSink& xsink, PyQoreObject* pyself, Q
 // raises AttributeError for the Qore exception for a member that cannot be accessed (INVALID-MEMBER,
 // PRIVATE-MEMBER), and returns true, or returns false for other exceptions
 static bool qore_python_member_attribute_error(ExceptionSink& xsink) {
-    QoreValue err = xsink.getExceptionErr();
-    if (err.getType() != NT_STRING) {
-        return false;
-    }
-    const char* errstr = err.get<const QoreStringNode>()->c_str();
-    if (strcmp(errstr, "INVALID-MEMBER") && strcmp(errstr, "PRIVATE-MEMBER")) {
+    // the string can be held in the value itself or be the base value of an enum value
+    QoreStringDataHelper err(xsink.getExceptionErr());
+    if (!err || (strcmp(err.c_str(), "INVALID-MEMBER") && strcmp(err.c_str(), "PRIVATE-MEMBER"))) {
         return false;
     }
     QoreStringValueHelper desc(xsink.getExceptionDesc());
@@ -1197,8 +1194,8 @@ static bool qore_python_has_data_descriptor(PyTypeObject* type, PyObject* attr) 
 static bool qore_python_has_member(QoreObject* obj, const char* member, ExceptionSink& xsink) {
     bool rv = obj->hasMember(member, &xsink);
     if (xsink) {
-        QoreValue err = xsink.getExceptionErr();
-        if (err.getType() == NT_STRING && !strcmp(err.get<const QoreStringNode>()->c_str(), "INVALID-MEMBER")) {
+        QoreStringDataHelper err(xsink.getExceptionErr());
+        if (err && !strcmp(err.c_str(), "INVALID-MEMBER")) {
             xsink.clear();
         }
         return false;

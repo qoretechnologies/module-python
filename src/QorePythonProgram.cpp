@@ -3276,9 +3276,8 @@ PyObject* QorePythonProgram::getOriginalPythonException(ExceptionSink& xsink) {
     }
     // the exception is raised again only if the Qore exception has the name of its class: Qore code can raise
     // another exception with a Python exception as its argument
-    QoreValue err(xsink.getExceptionErr());
-    if (err.getType() != NT_STRING
-        || qore_python_get_exception_name(Py_TYPE(ex)) != err.get<const QoreStringNode>()->c_str()) {
+    QoreStringDataHelper err(xsink.getExceptionErr());
+    if (!err || qore_python_get_exception_name(Py_TYPE(ex)) != err.c_str()) {
         return nullptr;
     }
     Py_INCREF(ex);
