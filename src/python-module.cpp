@@ -1777,10 +1777,12 @@ void QorePythonHelper::registerCancelCallback() {
         return rv;
     });
     // Re-check after registration: if an interrupt was already requested before registerCancelCallback()
-    // completed, schedule KeyboardInterrupt now (with the GIL held) so the upcoming Python call stops
-    // immediately rather than running to completion.  A small residual window remains before CPython
-    // polls the pending async exception.
+    // completed and cancellation is not deferred (e.g., defer_thread_cancel() or a trusted destructor),
+    // schedule KeyboardInterrupt now (with the GIL held) so the upcoming Python call stops immediately
+    // rather than running to completion.  A small residual window remains before CPython polls the
+    // pending async exception.
     if ((*interrupt_smh)->isInterruptRequested()
+            && qore_check_cancel(nullptr, "Python execution")
             && PyThreadState_SetAsyncExc(interrupt->thread_id, PyExc_KeyboardInterrupt) > 0) {
         interrupt->raised.store(true);
     }

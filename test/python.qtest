@@ -459,6 +459,8 @@ class PythonTest inherits Test {
         addTestCase("Qore code released by Python runs without the GIL", \gilReleaseTest());
         addTestCase("the destructors of Qore classes run for Python subclasses", \subclassDestructorTest());
         addTestCase("sandbox interrupt test", \sandboxInterruptTest());
+        addTestCase("Python calls in defer_thread_cancel and destructors finish on an interrupted Program",
+            \deferredInterruptTest());
         addTestCase("an interrupt stops running Python code", \runningInterruptTest());
         addTestCase("deleting a program interrupts the Python code that other threads run", \busyDeleteTest());
         addTestCase("interrupts while a Python thread calls Qore", \interruptPythonThreadTest());
@@ -6599,6 +6601,64 @@ def simple_func():
 
         # the interrupt that the host cleared no longer stops a call
         assertEq(42, p.callFunction("call_after_clear"));
+    }
+
+    #! Python calls inside defer_thread_cancel() and a trusted destructor run to completion on an interrupted Program
+    deferredInterruptTest() {
+        SandboxManager sm();
+        sm.setNetworkDefaultPolicy(True);
+        sm.setFilesystemDefaultPolicy(True);
+        sm.setNetworkBindDefaultPolicy(True);
+        sm.setUncontrolledApiPolicy(True);
+
+        Program p(PO_NEW_STYLE | PO_STRICT_ARGS | PO_REQUIRE_TYPES);
+        p.loadModule("python");
+        p.parse("
+our PythonProgram pp('
+def simple():
+    n = 0
+    for i in range(100000):
+        n += 1
+    return n
+', 'deferred.py');
+
+our hash<auto> rv = {};
+
+string sub call_py() {
+    try {
+        return 'returned ' + string(pp.callFunction('simple'));
+    } catch (hash<ExceptionInfo> ex) {
+        return ex.err + ': ' + ex.desc;
+    }
+}
+
+class CleanupHolder {
+    destructor() {
+        rv.in_destructor = call_py();
+    }
+}
+
+hash<auto> sub run_test(SandboxManager sm) {
+    rv.before = call_py();
+    CleanupHolder holder();
+    sm.requestInterrupt();
+    rv.interrupted = call_py();
+    rv.in_defer = defer_thread_cancel(\\call_py());
+    delete holder;
+    return rv;
+}
+", "deferred_interrupt");
+        p.run();
+        p.setSandboxManager(sm);
+
+        hash<auto> rv = p.callFunction("run_test", sm);
+        assertEq("returned 100000", rv.before);
+        assertRegex("^PROGRAM-INTERRUPTED:", rv.interrupted);
+        assertEq("returned 100000", rv.in_defer, "Python call in defer_thread_cancel() completes");
+        assertEq("returned 100000", rv.in_destructor, "Python call in destructor() completes");
+
+        sm.clearInterrupt();
+        assertEq("returned 100000", p.callFunction("call_py"));
     }
 
     importTest() {
