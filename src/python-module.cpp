@@ -1726,6 +1726,12 @@ QorePythonHelper::~QorePythonHelper() {
 }
 
 void QorePythonHelper::registerInterrupt() {
+    // Do not register a cancel callback while thread cancellation is explicitly deferred
+    // (defer_thread_cancel() / QoreCancelDeferralHelper), so an interrupt arriving while cleanup code
+    // runs in Python cannot stop it.
+    if (qore_is_cancel_deferred()) {
+        return;
+    }
     // the first helper of the program in the thread registers the callback: an inner one would clear the interrupt
     // raised for the outer one
     for (const QorePythonHelper* h = prev; h; h = h->prev) {
