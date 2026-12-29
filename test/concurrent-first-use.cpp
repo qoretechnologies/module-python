@@ -60,10 +60,16 @@ static int check(Import import_module, QoreProgram* p, bool attached) {
     std::thread b(worker, 1, "cmath");
     a.join();
     b.join();
-    if (!p->getExternalData("python") || !p->findNamespace("Python::math") || !p->findNamespace("Python::cmath")) {
-        fprintf(stderr, "missing Python program or imports after concurrent first use (attached=%d)\n", attached);
-        ++errors;
-    }
+    // each is reported on its own: a missing Program and a missing namespace have different causes (qore#9433)
+    auto check_found = [&](bool found, const char* what) {
+        if (!found) {
+            fprintf(stderr, "missing after concurrent first use (attached=%d): %s\n", attached, what);
+            ++errors;
+        }
+    };
+    check_found(p->getExternalData("python"), "Python program");
+    check_found(p->findNamespace("Python::math"), "namespace Python::math");
+    check_found(p->findNamespace("Python::cmath"), "namespace Python::cmath");
     return errors.load();
 }
 
