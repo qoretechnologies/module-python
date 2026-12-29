@@ -186,6 +186,32 @@ RuntimeWarning: the deletion of the Python program waits for 1 thread that is no
       @ref python_environment), so code that %Python runs while it initializes (\c sitecustomize, \c .pth files) must
       not create a process with \c fork()
 
+    @section python_child_signals Signals in Processes That Python Starts
+
+    %Qore blocks most signals in its threads and handles them in a thread of its own, and a process inherits the blocked
+    signals of the thread that starts it.  In a %Qore process, the module therefore starts the programs of %Python code
+    with no signal blocked and with the default action for each handled signal, so that \c SIGTERM and \c SIGINT end
+    them as usual, ex: with \c Popen.terminate().  This applies to:
+    - \c subprocess and \c os.popen()
+    - \c multiprocessing and \c concurrent.futures.ProcessPoolExecutor with the start methods \c "spawn" and
+      \c "forkserver"
+    - \c os.posix_spawn() and \c os.posix_spawnp(), unless the signals to block are given with \c setsigmask
+    - \c os.system()
+
+    Nothing is changed if %Qore does not handle signals (\c qore \c -b, or a %Python process that uses %Qore through
+    the \c qoreloader module).
+
+    Notes:
+    - \c os.fork(), which %Python allows in the main interpreter only (see @ref python_main_interpreter), still gives the
+      child the blocked signals: \c terminate() does not end a \c multiprocessing process with the start method
+      \c "fork"; use \c "spawn" or \c "forkserver" instead
+    - on Linux, \c subprocess uses \c fork() instead of \c vfork() for this, which takes longer the more memory the
+      process uses (about 30 milliseconds with 1 GB).  With %Python 3.13 and later, a program given with its full path
+      is started with \c posix_spawn() unless other options such as \c cwd are used; this does not depend on the memory
+    - on Linux, a program that \c subprocess starts still inherits the blocked signals if the real, effective and saved
+      group IDs of the process are not the same, or if the process may not set its own group ID, unless a group, a user
+      or \c preexec_fn is given
+
     @section python_environment The Process Environment
 
     Changes that %Python makes to the environment (\c os.environ, \c os.putenv(), \c os.unsetenv()) are made with the

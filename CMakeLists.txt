@@ -172,6 +172,7 @@ set(CPP_SRC
     src/PythonCallableCallReferenceNode.cpp
     src/qoreloadermodule.cpp
     src/QorePythonSignalWakeup.cpp
+    src/QorePythonChildSignals.cpp
     src/QoreMetaPathFinder.cpp
     src/QoreLoader.cpp
     src/JavaLoader.cpp
