@@ -119,6 +119,25 @@ class PythonAttrGate {
     }
 }
 
+#! codes of the exceptions of PythonAttrError
+enum PythonAttrErrorCode {
+    Missing = "INVALID-MEMBER",
+    Other = "OTHER-ERROR",
+}
+
+#! its member gate throws exceptions with different kinds of codes
+class PythonAttrError {
+    auto memberGate(string m) {
+        switch (m) {
+            case "short_code": throw "E1", "short";
+            case "missing": throw PythonAttrErrorCode::Missing, "missing";
+            case "other": throw PythonAttrErrorCode::Other, "other";
+            case "number": throw 5, "number";
+        }
+        return m;
+    }
+}
+
 #! its destructor throws an exception; used to raise chained Qore exceptions
 class PythonThrowingDestructor {
     destructor() {
@@ -2006,6 +2025,15 @@ def chain_on_qore(cb):
                 g();
             } catch (hash<ExceptionInfo> ex) {
                 throw "OTHER", ex.desc, ex.arg;
+            }
+        }));
+
+        # also with a short name
+        assertEq("E1: True", p.callFunction("identity", sub (code g) {
+            try {
+                g();
+            } catch (hash<ExceptionInfo> ex) {
+                throw "E1", ex.desc, ex.arg;
             }
         }));
 
@@ -4265,7 +4293,7 @@ object sub new_counter_args() { return new QoreCounterArgs(); }
     qoreObjectProtocolTest() {
         PythonProgram p("
 import weakref
-from qore.__root__ import PythonAttrDecl, PythonAttrDyn, PythonAttrGate
+from qore.__root__ import PythonAttrDecl, PythonAttrDyn, PythonAttrError, PythonAttrGate
 from qore.__root__.Qore.Thread import Queue, Mutex
 
 class Sub(PythonAttrDecl):
@@ -4289,6 +4317,18 @@ def error(f):
         f()
     except AttributeError as e:
         return str(e)
+
+def gate_errors():
+    o = PythonAttrError()
+    rv = {}
+    for name in ('short_code', 'missing', 'other', 'number', 'value'):
+        try:
+            rv[name] = getattr(o, name)
+        except AttributeError as e:
+            rv[name] = 'AttributeError: ' + str(e)
+        except Exception as e:
+            rv[name] = type(e).__name__ + ': ' + str(e.err)
+    return rv
 
 def identity():
     q = Queue()
@@ -4336,6 +4376,11 @@ def run():
 ", "objects.py");
 
         assertEq((True, True, True), p.callFunction("identity"));
+        # an exception of a member gate is an AttributeError only if its code is that of a missing or private member,
+        # whatever kind of value the code is
+        assertEq({"short_code": "QoreException: E1", "missing": "AttributeError: missing",
+            "other": "QoreException: OTHER-ERROR", "number": "QoreException: 5", "value": "value"},
+            p.callFunction("gate_errors"));
         # a Qore object passed twice from Qore is the same Python object
         Mutex m();
         assertTrue(p.callFunction("same", m, m));
