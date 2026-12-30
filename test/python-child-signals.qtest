@@ -1,0 +1,149 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+# Qore blocks signals in all of its threads: the processes that Python code starts must not inherit that, as they could
+# not be ended with SIGTERM or SIGINT then (qoretechnologies/qore#10415)
+
+%requires python
+%requires QUnit
+%requires FsUtil
+
+%exec-class PythonChildSignalsTest
+
+class PythonChildSignalsTest inherits QUnit::Test {
+    private {
+        #! what a child prints in which no signal is blocked
+        const None = "[]\n";
+
+        #! the directory of the Python code
+        const PythonDir = get_script_dir() + "/python-child-signals";
+
+        #! the functions that the module replaces
+        const Replaced = ("fork_exec", "fork_exec", "posix_spawn", "posix_spawnp", "system");
+    }
+
+    constructor() : Test("PythonChildSignalsTest", "1.0", \ARGV) {
+        addTestCase("each way to start a program", \waysTest());
+        addTestCase("a child can be ended", \terminateTest());
+        addTestCase("multiprocessing", \multiprocessingTest());
+        addTestCase("the resource tracker", \trackerTest());
+        addTestCase("the user, the groups and the caller's own signals are kept", \keptTest());
+        addTestCase("programs that cannot be started", \errorTest());
+        addTestCase("os.system()", \systemTest());
+        addTestCase("the main interpreter", \mainInterpreterTest());
+        addTestCase("subprocess is imported before the module is initialized", \earlyImportTest());
+        addTestCase("Qore does not handle signals", \noSignalHandlingTest());
+        set_return_value(main());
+    }
+
+    private PythonProgram getProgram() {
+        PythonProgram p("import sys\nsys.path.insert(0, " + sprintf("%y", PythonDir) + ")\n"
+            "sys.dont_write_bytecode = True\nfrom qore_child_signals import *\n", "child-signals.py");
+        if (!p.callFunction("python")) {
+            testSkip("the executable of the module's Python version is not installed");
+        }
+        return p;
+    }
+
+    waysTest() {
+        PythonProgram p = getProgram();
+        TmpDir tmp("python-child-signals-");
+        list<auto> before = p.callFunction("blocked");
+        # the test can fail only if signals are blocked in this thread
+        assertEq(Option::HAVE_SIGNAL_HANDLING, before.contains(SIGTERM));
+        hash<auto> result = p.callFunction("ways", tmp.path);
+        assertEq(11, result.size());
+        map assertEq(None, $1.value, $1.key), result.pairIterator();
+        assertEq(before, p.callFunction("blocked"), "the signals blocked in this thread");
+    }
+
+    terminateTest() {
+        assertEq(-SIGTERM, getProgram().callFunction("terminate"));
+    }
+
+    multiprocessingTest() {
+        PythonProgram p = getProgram();
+        list<auto> before = p.callFunction("blocked");
+        map assertEq(((), -SIGTERM), p.callFunction("by_multiprocessing", $1), $1), ("spawn", "forkserver");
+        assertEq(before, p.callFunction("blocked"), "the signals blocked in this thread");
+    }
+
+    trackerTest() {
+        # Python 3.11 unblocked SIGINT and SIGTERM in the calling thread
+        PythonProgram p = getProgram();
+        list<auto> result = p.callFunction("tracker");
+        assertEq((result[0], result[0], result[0]), result);
+        # the tracker itself must not be ended by the signals before it ignores them
+        assertEq(Option::HAVE_SIGNAL_HANDLING ? sprintf("[%d, %d]", SIGINT, SIGTERM) : "[]",
+            p.callFunction("tracker_child"));
+    }
+
+    keptTest() {
+        PythonProgram p = getProgram();
+        assertEq(sprintf("[%d]\n", SIGUSR1), p.callFunction("own_mask"));
+        list<auto> ids = p.callFunction("ids");
+        assertEq(ids[0], ids[1]);
+    }
+
+    errorTest() {
+        PythonProgram p = getProgram();
+        list<auto> before = p.callFunction("blocked");
+        assertEq(("FileNotFoundError", "FileNotFoundError", "FileNotFoundError", "IndexError", "TypeError"),
+            p.callFunction("errors"));
+        assertEq(before, p.callFunction("blocked"), "the signals blocked in this thread");
+    }
+
+    systemTest() {
+        PythonProgram p = getProgram();
+        # the shell gets a signal that is blocked in this thread
+        assertEq((7, -9, -SIGTERM, 3, "TypeError", "TypeError", "ValueError", "TypeError"),
+            p.callFunction("system_status"));
+        TmpDir tmp("python-child-signals-");
+        assertEq("from Python", p.callFunction("system_env", tmp.path + "/env"));
+    }
+
+    mainInterpreterTest() {
+        getProgram();
+        string out = backquote(sprintf("QORE_PYTHON_MAIN_INTERPRETER=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=%s "
+            "qore %s 2>&1", PythonDir, get_script_dir() + "/python-child-signals-main.q"));
+        assertEq("main interpreter: True\npreexec_fn: []\npreexec_fn that blocks a signal: kept\n"
+            "spawn: [[], -15]\nforkserver: [[], -15]\n"
+            "signals sent: True, bytes from children: 0\n", out);
+    }
+
+    # runs code in another process and returns its output
+    private string run(string args, string python_path, string src) {
+        TmpDir tmp("python-child-signals-");
+        string script = tmp.path + "/script.qr";
+        File f();
+        f.open2(script, O_CREAT | O_TRUNC | O_WRONLY);
+        f.write(src);
+        f.close();
+        return backquote(sprintf("PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=%s qore %s %s 2>&1", python_path, args, script));
+    }
+
+    earlyImportTest() {
+        getProgram();
+        TmpDir tmp("python-child-signals-");
+        File f();
+        f.open2(tmp.path + "/sitecustomize.py", O_CREAT | O_TRUNC | O_WRONLY);
+        f.write("import subprocess, sys\nsys.early_subprocess = subprocess\n");
+        f.close();
+        assertEq(sprintf("True %y %s", Replaced, None), run("", tmp.path + ":" + PythonDir, "%requires python
+PythonProgram::evalStatementKeep('import sys, subprocess, qore_child_signals as q');
+printf('%y %y %s', PythonProgram::evalExpression('sys.early_subprocess is subprocess'),
+    PythonProgram::evalExpression('q.replaced()'), PythonProgram::evalExpression('q.output(q.argv())'));
+"));
+    }
+
+    noSignalHandlingTest() {
+        assertEq(Option::HAVE_SIGNAL_HANDLING ? Replaced : (), getProgram().callFunction("replaced"));
+        # Python's own functions are used
+        assertEq("[] " + None, run("-b", PythonDir, "%requires python
+PythonProgram::evalStatementKeep('import qore_child_signals as q');
+printf('%y %s', PythonProgram::evalExpression('q.replaced()'), PythonProgram::evalExpression('q.output(q.argv())'));
+"));
+    }
+}

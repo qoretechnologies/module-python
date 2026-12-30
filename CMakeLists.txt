@@ -172,6 +172,7 @@ set(CPP_SRC
     src/PythonCallableCallReferenceNode.cpp
     src/qoreloadermodule.cpp
     src/QorePythonSignalWakeup.cpp
+    src/QorePythonChildSignals.cpp
     src/QoreMetaPathFinder.cpp
     src/QoreLoader.cpp
     src/JavaLoader.cpp
@@ -277,7 +278,8 @@ if (UNIX)
     target_link_libraries(python-first-use PRIVATE ${Python3_LIBRARIES} ${QORE_LIBRARY} Threads::Threads ${CMAKE_DL_LIBS})
     enable_testing()
     add_test(NAME python-first-use COMMAND python-first-use $<TARGET_FILE:python>)
-    set_tests_properties(python-first-use PROPERTIES TIMEOUT 60 ENVIRONMENT "QORE_MODULE_DIR=$<TARGET_FILE_DIR:python>")
+    set_tests_properties(python-first-use PROPERTIES TIMEOUT 60 ENVIRONMENT
+        "QORE_MODULE_DIR=$<TARGET_FILE_DIR:python>;PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/test/concurrent-import")
     add_custom_target(check-python-first-use
         COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure -R "^python-first-use$"
         DEPENDS python python-first-use VERBATIM)

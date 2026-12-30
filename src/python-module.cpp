@@ -37,6 +37,7 @@
 #include "QorePythonStackLocationHelper.h"
 #include "QorePythonInterpreterTypes.h"
 #include "python_fork_gil.h"
+#include "QorePythonChildSignals.h"
 
 #include <qore/QoreForkHandler.h>
 
@@ -276,6 +277,9 @@ int qore_python_register_fork_protocol(QoreString& err) {
         return -1;
     }
     rc = pthread_atfork(python_fork_protocol_prepare, python_fork_protocol_parent, python_fork_protocol_child);
+    if (!rc) {
+        rc = QorePythonChildSignals::registerForkHandler();
+    }
     if (rc) {
         err.sprintf("cannot register the fork handlers of the module: %s", strerror(rc));
         return -1;
@@ -732,7 +736,7 @@ void QorePythonQoreEntryHelper::applySandbox() {
    Python code and release the GIL, is disabled meanwhile, so the lock is never held while a thread waits for the GIL
    (see design/python-module.md, "The Process Environment").  Holding it for all of Py_NewInterpreter() instead would
    hold it while the new interpreter runs Python code (importlib, site), which releases the GIL; a thread that holds
-   the GIL while it forks (os.fork(), or _posixsubprocess on platforms without vfork()) waits for the lock in Qore's
+   the GIL while it forks (os.fork(), or _posixsubprocess, see QorePythonChildSignals.h) waits for the lock in Qore's
    fork handlers, and the creating thread would wait for the GIL while holding the lock.
 */
 struct QorePythonEnvironmentExecSlot {
@@ -1722,6 +1726,12 @@ QorePythonHelper::~QorePythonHelper() {
 }
 
 void QorePythonHelper::registerInterrupt() {
+    // Do not register a cancel callback while thread cancellation is explicitly deferred
+    // (defer_thread_cancel() / QoreCancelDeferralHelper), so an interrupt arriving while cleanup code
+    // runs in Python cannot stop it.
+    if (qore_is_cancel_deferred()) {
+        return;
+    }
     // the first helper of the program in the thread registers the callback: an inner one would clear the interrupt
     // raised for the outer one
     for (const QorePythonHelper* h = prev; h; h = h->prev) {
@@ -1772,6 +1782,16 @@ void QorePythonHelper::registerCancelCallback() {
         }
         return rv;
     });
+    // Re-check after registration: if an interrupt was already requested before registerCancelCallback()
+    // completed and cancellation is not deferred (e.g., defer_thread_cancel() or a trusted destructor),
+    // schedule KeyboardInterrupt now (with the GIL held) so the upcoming Python call stops immediately
+    // rather than running to completion.  A small residual window remains before CPython polls the
+    // pending async exception.
+    if ((*interrupt_smh)->isInterruptRequested()
+            && qore_check_cancel(nullptr, "Python execution")
+            && PyThreadState_SetAsyncExc(interrupt->thread_id, PyExc_KeyboardInterrupt) > 0) {
+        interrupt->raised.store(true);
+    }
 }
 
 void QorePythonHelper::deactivateInterrupt() {

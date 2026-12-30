@@ -428,7 +428,9 @@ auto sub call2(string f) { return PythonProgram::evalExpression(f)(argv[0], argv
             Program p = program("1", "int sub pgm_id() { return 21; }\n");
             p.callFunction("keep", "import threading, sys\nevent = threading.Event()\nsys.qmi_event = event\n"
                 "sys.qmi_result = []\ndone = threading.Event()\nsys.qmi_done = done\nsys.qmi_new = threading.Event()\n"
+                "sys.qmi_left = threading.Event()\n"
                 "from qore.__root__ import pgm_id\ndef start(cb):\n    def work():\n        cb(1)\n"
+                "        sys.qmi_left.set()\n"
                 "        sys.qmi_event.wait()\n        try:\n"
                 "            import qore.__root__\n"
                 "            sys.qmi_result.append(qore.__root__.pgm_id())\n"
@@ -442,6 +444,8 @@ auto sub call2(string f) { return PythonProgram::evalExpression(f)(argv[0], argv
                 "    threading.Thread(target=work, daemon=True).start()");
             p.callFunction("call", "start", auto sub (auto v) { started.push(v); });
             assertEq(1, started.get());
+            # the deletion of the Program interrupts a thread that is still in the call to Qore
+            p.callFunction("keep", "sys.qmi_left.wait()");
         }
         Program p = program("1", "int sub pgm_id() { return 22; }\n");
         assertTrue(p.callFunction("is_main"));
@@ -452,7 +456,7 @@ auto sub call2(string f) { return PythonProgram::evalExpression(f)(argv[0], argv
         assertEq(22, l[1], "a thread that it starts now does");
         p.callFunction("keep", "from qore.__root__ import pgm_id");
         assertEq(22, p.callFunction("expr", "pgm_id()"), "the modules of the Program are its own");
-        p.callFunction("keep", "del sys.qmi_event, sys.qmi_done, sys.qmi_new, sys.qmi_result");
+        p.callFunction("keep", "del sys.qmi_event, sys.qmi_done, sys.qmi_new, sys.qmi_left, sys.qmi_result");
     }
 
     # the deletion of a Program waits for the calls that run in it

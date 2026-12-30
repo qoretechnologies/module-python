@@ -78,7 +78,6 @@ class QorePythonProgram : public AbstractQoreProgramExternalDataEx {
 #else
 class QorePythonProgram : public AbstractQoreProgramExternalData {
 #endif
-    friend class PythonModuleContextHelper;
 public:
     typedef std::set<std::string> strset_t;
 
@@ -300,6 +299,7 @@ public:
     DLLLOCAL void releaseContext(const QorePythonThreadInfo& oldstate) const;
 
     DLLLOCAL void addObj(PyObject* obj) {
+        AutoLocker al(py_thr_lck);
         obj_sink.push_back(obj);
     }
 
@@ -412,12 +412,9 @@ public:
     //! Saves a unique string
     DLLLOCAL const char* saveString(const char* str) {
         std::string sstr = str;
-        strset_t::iterator i = strset.lower_bound(sstr);
-        if (i != strset.end() && *i == sstr) {
-            return (*i).c_str();
-        }
-        i = strset.insert(i, sstr);
-        return (*i).c_str();
+        AutoLocker al(py_thr_lck);
+        // the strings in the set are not moved when others are added
+        return strset.insert(std::move(sstr)).first->c_str();
     }
 
     //! Saves Qore objects in thread-local data or using a callback
@@ -752,10 +749,9 @@ protected:
     qore_program_id_t qpgm_id = QORE_PYTHON_NO_PROGRAM_ID;
     //! Python namespace ptr
     QoreNamespace* pyns = nullptr;
-    //! module context when importing Python modules to Qore
-    const char* module_context = nullptr;
 
-    // list of objects to dereference when classes are deleted
+    // list of objects to dereference when classes are deleted; guarded by py_thr_lck, as the GIL does not serialize the
+    // threads in free-threaded builds
     typedef std::vector<PyObject*> obj_sink_t;
     obj_sink_t obj_sink;
 
@@ -850,11 +846,23 @@ protected:
     typedef std::map<PyObject*, QoreExternalFunction*> flmap_t;
     flmap_t flmap;
 
-    //! ensures modulea are only imported once
+    //! ensures modules are only imported once; guarded by py_thr_lck, as obj_sink
     typedef std::set<PyObject*> pyobj_set_t;
     pyobj_set_t mod_set;
 
-    //! set of unique strings
+    //! Returns true if the import of the module has been started
+    DLLLOCAL bool isModuleImported(PyObject* mod) const {
+        AutoLocker al(py_thr_lck);
+        return mod_set.find(mod) != mod_set.end();
+    }
+
+    //! Registers the import of the module; returns false if it has already been started
+    DLLLOCAL bool startModuleImport(PyObject* mod) {
+        AutoLocker al(py_thr_lck);
+        return mod_set.insert(mod).second;
+    }
+
+    //! set of unique strings; guarded by py_thr_lck, as obj_sink
     strset_t strset;
 
     //! mutex for thread state map and counter operations
@@ -1419,20 +1427,41 @@ private:
     QorePythonProgram* py_pgm;
 };
 
+//! Sets the module that the current thread imports from Python to Qore
+/** The context belongs to the thread: other threads can import modules into the same program at the same time, also
+    with the GIL, which is released while an import runs Python code (ex: the __getattr__() of a module)
+*/
 class PythonModuleContextHelper {
 public:
-    DLLLOCAL PythonModuleContextHelper(QorePythonProgram* pypgm, const char* mod) : pypgm(pypgm),
-        old_module(pypgm->module_context) {
-        pypgm->module_context = mod;
+    DLLLOCAL PythonModuleContextHelper(const QorePythonProgram* pypgm, const char* mod) : pypgm(pypgm), mod(mod),
+            prev(current) {
+        current = this;
     }
 
     DLLLOCAL ~PythonModuleContextHelper() {
-        pypgm->module_context = old_module;
+        assert(current == this);
+        current = prev;
     }
 
+    //! Returns the module that the current thread imports into the given program, or nullptr if there is none
+    DLLLOCAL static const char* get(const QorePythonProgram* pypgm) {
+        for (const PythonModuleContextHelper* h = current; h; h = h->prev) {
+            if (h->pypgm == pypgm) {
+                return h->mod;
+            }
+        }
+        return nullptr;
+    }
+
+    PythonModuleContextHelper(const PythonModuleContextHelper&) = delete;
+    PythonModuleContextHelper& operator=(const PythonModuleContextHelper&) = delete;
+
 private:
-    QorePythonProgram* pypgm;
-    const char* old_module;
+    const QorePythonProgram* pypgm;
+    const char* mod;
+    const PythonModuleContextHelper* prev;
+
+    static thread_local const PythonModuleContextHelper* current;
 };
 
 #endif

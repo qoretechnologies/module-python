@@ -853,7 +853,7 @@ Qore serializes every access to the C environment with one process-wide read-wri
   These exec functions run C code only, so the lock is never held while a thread waits for the GIL.  The lock is not
   held for all of `Py_NewInterpreter()`: the new interpreter runs Python code (importlib, `site`), which can release
   the GIL to another thread, and a thread that holds the GIL while it forks (`os.fork()` in the main interpreter of
-  a Python process hosting Qore, or `_posixsubprocess` on platforms without `vfork()`, such as macOS) waits for the
+  a Python process hosting Qore, or `_posixsubprocess`, see "Signals of Started Processes") waits for the
   lock in Qore's fork handlers, so the creating thread would wait for the GIL while holding the lock, a deadlock.
 - Python C code that calls `getenv()` or `setenv()` directly at other times (ex: `time.tzset()`,
   `time.localtime()`) is not serialized with Qore.
@@ -966,6 +966,37 @@ The GIL interplay, measured on Linux with Python 3.14 (GIL build):
   states and object references dropped without being released); this cannot be reached or tested while CPython
   crashes first.
 
+## Signals of Started Processes
+
+Qore blocks nearly all signals in its threads (`QoreSignalManager`), and a process inherits the signal mask of the
+thread that starts it, also over `exec()`.  `QorePythonChildSignals` (src/QorePythonChildSignals.cpp) replaces the
+functions that start processes in every interpreter when `qoreloader` is initialized, if Qore handles signals
+(`QORE_OPT_SIGNAL_HANDLING`).  Each replacement is a C function whose `self` is the original function.
+
+| Function | What happens |
+|---|---|
+| `_posixsubprocess.fork_exec` (`subprocess`, `multiprocessing`) | a thread-local mark is set for the call; the module's `pthread_atfork()` child handler, which does nothing without the mark, sets handled signals to the default action and then empties the mask |
+| `os.posix_spawn`, `os.posix_spawnp` (`subprocess` with Python 3.13+ in some cases) | `setsigmask=()` is added if the caller gives none |
+| `os.system` | the shell is started with `posix_spawn()`; the C library's `system()` passes on the mask of the calling thread |
+
+- The mask cannot be emptied in the parent around the call: a signal sent to the process would then be delivered to
+  that thread.
+- **Order in the child:** the handlers are reset before the mask is emptied.  Python's handler would otherwise run in
+  the child and write to the wakeup pipe that it shares with the parent.
+- **`vfork()`:** CPython uses it on Linux if no user, group or `preexec_fn` is given; it runs no fork handlers, and its
+  child shares the memory of the parent.  The wrapper gives the group ID that the process has already, which makes
+  CPython use `fork()`.  This is the only way that all versions have (`allow_vfork` is gone in 3.14).  It is done only
+  if the three group IDs are equal and `setregid()` with them succeeds in the calling thread; the raw system call is
+  used, which concerns one thread only.
+- `fork()` with the GIL held runs Qore's fork handlers in the parent, as `os.fork()` does; the invariants above
+  apply (no thread waits for the GIL with one of those locks held).
+- **Resource tracker of `multiprocessing`:** some versions of Python block `SIGINT` and `SIGTERM` in the calling thread
+  while they start it, and then unblock both, whatever their state was.  The wrapper empties the tracker module's
+  list of these signals, so the thread keeps Qore's mask; the tracker gets both signals blocked, as the module intends,
+  until it ignores them.
+- `os.fork()` is not covered: Qore code in the child can set a signal handler, which needs the signals blocked in all
+  threads.
+
 ## Python Shutdown Handling
 
 ### The Problem
@@ -1049,6 +1080,7 @@ When running valgrind:
 - `python3XX_internals.h`: Version-specific Python internals access
 - `QorePythonProgram.cpp`: Main interpreter/thread state management
 - `python-module.cpp`: `QorePythonGilHelper` and `QorePythonReleaseGilHelper` classes
+- `QorePythonChildSignals.h/.cpp`: the signals of processes that Python code starts
 - `QC_PythonProgram.qpp`: Qore API for PythonProgram class
 - `QorePythonDeclHandle.h/.cpp`: handles of the Qore declarations held by Python types (see "Lifetime of Qore
   Declarations Used from Python")

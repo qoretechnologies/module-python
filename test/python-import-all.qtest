@@ -7,6 +7,7 @@
 
 %prepend-module-path "${SCRIPT_DIR}/../build"
 %requires python
+%requires reflection
 %requires QUnit
 %requires FsUtil
 %requires Util
@@ -84,6 +85,18 @@ class PythonImportAllTest inherits QUnit::Test {
             "qia_alias.py": "import sys, qia_real\nsys.modules[__name__] = qia_real\n",
             "qia_real/__init__.py": "__all__ = ['sub']\n",
             "qia_real/sub.py": "def func():\n    return 'real'\n",
+
+            # a package that lists itself: it is imported once
+            "qia_self/__init__.py": "import sys\n__all__ = ['me', 'func']\nme = sys.modules[__name__]\n"
+                "def func():\n    return 5\n",
+
+            # a module that calls Qore while it is imported, with names before and after
+            "qia_outer.py": "__all__ = ['o_first', 'o_held', 'o_last']\ndef o_first():\n    return 1\n"
+                "def o_last():\n    return 3\ndef __getattr__(name):\n    if name == 'o_held':\n"
+                "        from qore.__root__ import nested\n        nested()\n        return o_last\n"
+                "    raise AttributeError(name)\n",
+            "qia_other.py": "from qia_outer import o_first, o_last, __all__, __getattr__\n",
+            "qia_inner.py": "def i_func():\n    return 11\n",
         };
     }
 
@@ -97,6 +110,10 @@ class PythonImportAllTest inherits QUnit::Test {
         addTestCase("packages that import each other", \cycleTest());
         addTestCase("a Program that cannot run Python code", \restrictedTest());
         addTestCase("a package with another name", \aliasTest());
+        addTestCase("a package that lists itself", \selfTest());
+        addTestCase("an import during another import", \nestedTest());
+        addTestCase("an import during the import of another Program", \nestedProgramTest());
+        addTestCase("another Python program is used during an import", \otherProgramTest());
         addTestCase("the standard library", \libraryTest());
         set_return_value(main());
     }
@@ -211,6 +228,73 @@ class PythonImportAllTest inherits QUnit::Test {
 
     aliasTest() {
         assertEq("real", import("qia_alias").callFunction("Python::qia_alias::sub::func"));
+    }
+
+    selfTest() {
+        Program p = import("qia_self");
+        assertEq(5, p.callFunction("Python::qia_self::func"));
+        assertFalse(p.existsFunction("Python::qia_self::me::func"));
+    }
+
+    #! Imports the module "qia_outer" or "qia_other" into the given Program; it calls the given code in the middle
+    private importOuter(Program p, code<nothing()> nested, string module = "qia_outer") {
+        p.loadModule("python");
+        p.parse("our *code held;\nsub set(*code c) { held = c; }\nsub nested() { held(); }\n"
+            "auto sub py(string expr) { return PythonProgram::evalExpression(expr); }\n", "nested");
+        p.issueModuleCmd("python", "add-module-path " + tmp.path);
+        p.callFunction("set", nested);
+        on_exit {
+            p.callFunction("set");
+        }
+        p.issueModuleCmd("python", "import " + module);
+        # all the names are in the module's own namespace
+        assertEq(1, p.callFunction("Python::" + module + "::o_first"));
+        assertEq(3, p.callFunction("Python::" + module + "::o_last"));
+    }
+
+    # the names after the inner import belong to the outer module (qore#9433)
+    nestedTest() {
+        Program p(PO_NEW_STYLE);
+        importOuter(p, sub () { p.issueModuleCmd("python", "import qia_inner"); });
+        assertEq(11, p.callFunction("Python::qia_inner::i_func"));
+        assertFalse(p.existsFunction("Python::qia_inner::o_last"));
+        assertFalse(p.existsFunction("Python::qia_outer::i_func"));
+    }
+
+    # each Program has its own module, also if both import one at the same time in one thread (qore#9433)
+    nestedProgramTest() {
+        Program p1(PO_NEW_STYLE);
+        Program p2(PO_NEW_STYLE);
+        *string path;
+        importOuter(p1, sub () {
+            # the import can get the attribute more than once
+            if (path) {
+                return;
+            }
+            # a Python function of the first Program: it runs there wherever it is called
+            code odd = p1.callFunction("py", "lambda: type('Odd', (), {'__module__': ''})()");
+            importOuter(p2, sub () {
+                if (!path) {
+                    path = Class::getClass(odd()).getPathName();
+                }
+            }, "qia_other");
+        });
+        assertEq("Python::qia_outer::Odd", path, "a class without a module belongs to the module of its Program");
+    }
+
+    # the module that is imported into a Program does not matter in another Python program (qore#9433)
+    otherProgramTest() {
+        # it has its own interpreter; Program objects without a sandbox would use the one that calls Qore
+        PythonProgram other("", "other");
+        *string path;
+        importOuter(new Program(PO_NEW_STYLE), sub () {
+            # the import can get the attribute more than once
+            if (!path) {
+                object odd = other.evalExpression("type('Odd', (), {'__module__': ''})()");
+                path = Class::getClass(odd).getPathName();
+            }
+        });
+        assertEq("Python::Odd", path, "a class without a module is in the namespace of Python itself");
     }
 
     libraryTest() {

@@ -32,6 +32,7 @@
 #endif
 #include "PythonQoreCallable.h"
 #include "QorePythonSignalWakeup.h"
+#include "QorePythonChildSignals.h"
 #include "QorePythonInterpreterTypes.h"
 #ifdef QORE_PYTHON_HAVE_FORK_GIL_CHECK
 #include "python_fork_gil.h"
@@ -774,6 +775,11 @@ static int slot_qoreloader_exec(PyObject *m) {
 
     // changes to os.environ in this interpreter are serialized with the environment changes of Qore
     if (qore_python_install_environment_functions()) {
+        return -1;
+    }
+
+    // the processes that Python code starts do not inherit the signals that Qore blocks
+    if (QorePythonChildSignals::install()) {
         return -1;
     }
 

@@ -60,6 +60,10 @@
       <a href="https://github.com/qoretechnologies/qore/issues/5503">issue 5503</a>)
 
     <b>Bug Fixes:</b>
+    - programs that %Python code starts in a %Qore process, ex: with \c subprocess, \c multiprocessing or
+      \c os.system(), no longer inherit the signals that %Qore blocks: \c SIGTERM and \c SIGINT did not end them, and
+      \c Popen.terminate() had no effect; see @ref python_child_signals
+      (<a href="https://github.com/qoretechnologies/qore/issues/10415">issue 10415</a>)
     - importing a whole %Python module no longer fails if one of its symbols cannot be converted to %Qore or if a
       module in the package cannot list its symbols, and an import that names a submodule whose own import fails raises
       the exception instead of ignoring it; see @ref python_importguide
@@ -493,6 +497,9 @@
       reported to the code that deletes the %Program; @ref Python::PythonProgramCopyErrors "PythonProgramCopyErrors"
       tells whether the module was built with this support
       (<a href="https://github.com/qoretechnologies/qore/issues/6918">issue 6918</a>)
+    - modules that two threads import into one %Program at the same time no longer get each other's symbols, or lose
+      their namespace; this happened mainly with free-threaded %Python
+      (<a href="https://github.com/qoretechnologies/qore/issues/9433">issue 9433</a>)
 
     <b>Build System Changes:</b>
     - Requires a C++17-compatible compiler
