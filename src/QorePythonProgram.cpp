@@ -92,6 +92,7 @@ static bool _qore_PyThreadState_IsCurrent(PyThreadState* tstate) {
 QorePythonProgram::py_thr_map_t QorePythonProgram::py_thr_map;
 QorePythonProgram::py_global_tid_map_t QorePythonProgram::py_global_tid_map;
 QoreThreadLock QorePythonProgram::py_thr_lck;
+thread_local const PythonModuleContextHelper* PythonModuleContextHelper::current = nullptr;
 QoreThreadLock QorePythonProgram::main_ts_lck;
 
 // fork handlers of the process-wide locks of this class (see QoreForkHandler.h)
@@ -6205,6 +6206,7 @@ QoreClass* QorePythonProgram::getCreateQorePythonClass(ExceptionSink* xsink, PyT
 
 QoreNamespace* QorePythonProgram::getNamespaceForObject(PyObject* obj) {
     //printd(5, "QorePythonProgram::getNamespaceForObject() obj: %p (%s)\n", obj, Py_TYPE(obj)->tp_name);
+    const char* module_context = PythonModuleContextHelper::get(this);
     QoreString ns_path;
 
     // use the __name__ attribute to derive the namespace path if possible
@@ -6256,6 +6258,7 @@ QoreNamespace* QorePythonProgram::getNamespaceForObject(PyObject* obj) {
 
 QoreNamespace* QorePythonProgram::getNamespaceForClass(ExceptionSink* xsink, PyTypeObject* type,
         const QoreString& relative_path) {
+    const char* module_context = PythonModuleContextHelper::get(this);
     QoreString module_name;
     bool defining_module = false;
     // Unlike functions re-exported by a module, a class has one wrapper shared by all import routes and bases.
@@ -7530,7 +7533,9 @@ int QorePythonProgram::saveModule(const char* name, PyObject* mod) {
     }
     if (claimed_main) {
         try {
-            main_module_names.insert(name);
+            std::string str(name);
+            AutoLocker al(py_thr_lck);
+            main_module_names.insert(std::move(str));
         } catch (const std::bad_alloc&) {
             PyErr_NoMemory();
             return -1;
@@ -7561,7 +7566,7 @@ int QorePythonProgram::import(ExceptionSink* xsink, const char* module, const ch
             }
 
             // if the module has already been imported, then ignore
-            if (mod_set.find(*mod) != mod_set.end()) {
+            if (isModuleImported(*mod)) {
                 return 0;
             }
 
@@ -7590,7 +7595,7 @@ int QorePythonProgram::import(ExceptionSink* xsink, const char* module, const ch
     }
 
     // if the module has already been imported, then ignore
-    if (mod_set.find(*mod) != mod_set.end()) {
+    if (isModuleImported(*mod)) {
         return 0;
     }
 
@@ -7685,10 +7690,9 @@ int QorePythonProgram::importModule(ExceptionSink* xsink, PyObject* mod, const c
     PythonModuleContextHelper mch(this, module);
 
     // if the module has already been imported, then ignore
-    if (mod_set.find(mod) != mod_set.end()) {
+    if (!startModuleImport(mod)) {
         return 0;
     }
-    mod_set.insert(mod);
 
     PyObject* main = PyImport_AddModule("__main__");
     assert(main);
@@ -7927,6 +7931,8 @@ int QorePythonProgram::importSymbol(ExceptionSink* xsink, PyObject* value, const
     }
     const QoreTypeInfo* typeInfo = v->getFullTypeInfo();
 
+    const char* module_context = PythonModuleContextHelper::get(this);
+    assert(module_context);
     QoreString ns_path = module_context;
     ns_path.replaceAll(".", "::");
     QoreNamespace* ns = pyns->findCreateNamespacePathAll(ns_path.c_str());

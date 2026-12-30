@@ -497,6 +497,9 @@
       reported to the code that deletes the %Program; @ref Python::PythonProgramCopyErrors "PythonProgramCopyErrors"
       tells whether the module was built with this support
       (<a href="https://github.com/qoretechnologies/qore/issues/6918">issue 6918</a>)
+    - modules that two threads import into one %Program at the same time no longer get each other's symbols, or lose
+      their namespace; this happened mainly with free-threaded %Python
+      (<a href="https://github.com/qoretechnologies/qore/issues/9433">issue 9433</a>)
 
     <b>Build System Changes:</b>
     - Requires a C++17-compatible compiler
