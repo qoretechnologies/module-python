@@ -130,7 +130,8 @@ class PythonAttrError {
     auto memberGate(string m) {
         switch (m) {
             case "short_code": throw "E1", "short";
-            case "missing": throw PythonAttrErrorCode::Missing, "missing";
+            # the text differs from the member's name: Python 3.16 replaces a text that is only the name
+            case "missing": throw PythonAttrErrorCode::Missing, "no such value";
             case "other": throw PythonAttrErrorCode::Other, "other";
             case "number": throw 5, "number";
         }
@@ -4378,7 +4379,7 @@ def run():
         assertEq((True, True, True), p.callFunction("identity"));
         # an exception of a member gate is an AttributeError only if its code is that of a missing or private member,
         # whatever kind of value the code is
-        assertEq({"short_code": "QoreException: E1", "missing": "AttributeError: missing",
+        assertEq({"short_code": "QoreException: E1", "missing": "AttributeError: no such value",
             "other": "QoreException: OTHER-ERROR", "number": "QoreException: 5", "value": "value"},
             p.callFunction("gate_errors"));
         # a Qore object passed twice from Qore is the same Python object
