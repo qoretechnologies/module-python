@@ -110,7 +110,10 @@ def terminate():
 def errors():
     """the exceptions for programs that cannot be started, and the exit status of a program"""
     result = []
-    for func in (lambda: subprocess.run(["qore-no-such-program"]), lambda: subprocess.run(["/no/such/program"]),
+    # a directory of the caller's search path that this user cannot read would give a PermissionError
+    path = {"PATH": "/usr/bin:/bin"}
+    for func in (lambda: subprocess.run(["qore-no-such-program"], env=path),
+                 lambda: subprocess.run(["/no/such/program"]),
                  lambda: os.posix_spawn("/no/such/program", ["x"], {}), lambda: subprocess.run([]),
                  lambda: subprocess.run([None])):
         try:
